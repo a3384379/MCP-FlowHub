@@ -92,12 +92,14 @@ function Verification({ chunk }: { chunk: ArtifactChunk }) {
 export function RunArtifacts({
   runId,
   artifacts,
+  steps,
   onPreview,
   getChunk,
   getDownload,
 }: {
   runId: string;
   artifacts: ArtifactSummary[];
+  steps: { nodeId: string; title?: string }[];
   onPreview: (id: string | null) => void;
   getChunk: (path: string, signal: AbortSignal) => Promise<ArtifactChunk>;
   getDownload: (path: string, signal: AbortSignal) => Promise<Response>;
@@ -199,6 +201,7 @@ export function RunArtifacts({
     }
   }
 
+  const stepTitles = new Map(steps.map(({ nodeId, title }) => [nodeId, title]));
   return (
     <section className="panel">
       <h2>
@@ -206,6 +209,8 @@ export function RunArtifacts({
       </h2>
       {!artifacts.length && <p>尚未收集到证据。</p>}
       {artifacts.map((artifact) => {
+        const title = artifact.nodeId && stepTitles.get(artifact.nodeId);
+        const step = title || artifact.nodeId || "未记录";
         const selected = preview?.id === artifact.id ? preview : null;
         const currentDownload = download?.id === artifact.id ? download : null;
         const expired =
@@ -218,11 +223,10 @@ export function RunArtifacts({
                 {artifact.mimeType === "text/markdown" ? "▧" : "▤"}
               </span>
               <div className="run-artifact-meta">
-                <strong>
-                  {artifact.nodeId ?? "附件"} · {artifact.mimeType}
-                </strong>
+                <strong>生成步骤 · {step}</strong>
                 <small>
-                  {artifact.id}
+                  {title && title !== artifact.nodeId && `${artifact.nodeId} · `}
+                  {artifact.mimeType} · {artifact.id}
                   {typeof artifact.byteLength === "number" &&
                     ` · ${artifact.byteLength} bytes`}
                 </small>
@@ -274,6 +278,7 @@ export function RunArtifacts({
                 tabIndex={-1}
                 ref={previewRegion}
               >
+                <p>生成步骤 · {step}</p>
                 {selected.pending && <p role="status">正在读取附件…</p>}
                 {selected.error && (
                   <p className="error" role="alert">

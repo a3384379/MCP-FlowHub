@@ -3518,6 +3518,7 @@ function App() {
                       key={run.runId}
                       runId={run.runId}
                       artifacts={Array.isArray(run.artifacts) ? run.artifacts : []}
+                      steps={Array.isArray(run.nodeDetails) ? run.nodeDetails : []}
                       onPreview={setPreviewArtifactId}
                       getChunk={(path, signal) => api(path, "GET", undefined, undefined, signal)}
                       getDownload={(path, signal) => apiResponse(path, "GET", undefined, undefined, signal)}

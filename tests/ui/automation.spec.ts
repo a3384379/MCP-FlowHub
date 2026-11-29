@@ -211,11 +211,18 @@ test("automatic incident run has no approval controls and a restricted host comp
     await expect(page.getByText("调用参数", { exact: true })).toHaveCount(2);
     await expect(page.locator(".artifact")).toHaveCount(4);
     const completed = await status();
+    for (const artifact of completed.artifacts) {
+      const step = workflow.nodes.find((node: any) => node.id === artifact.nodeId);
+      const row = page.locator(".artifact").filter({ hasText: artifact.id });
+      await expect(row.getByText("生成步骤 · " + step.title, { exact: true })).toBeVisible();
+    }
     for (const [mimeType, extension] of [["text/markdown", "md"], ["text/html", "html"]]) {
       const artifact = completed.artifacts.find((entry: { mimeType: string }) => entry.mimeType === mimeType);
       const artifactPath = "/runs/" + runId + "/artifacts/" + artifact.id;
       const row = page.locator(".artifact").filter({ hasText: artifact.id });
       await row.getByRole("button", { name: "查看", exact: true }).click();
+      await expect(page.getByRole("region", { name: "附件预览" }))
+        .toContainText("生成步骤 · 宿主报告 Skill 与显式模板降级");
       const doc = page.frameLocator('iframe[title="报告内容"]');
       await expect(doc.getByRole("heading", { name: "问题摘要" })).toBeVisible();
       const evidenceLink = doc.getByRole("navigation", { name: "报告目录" })

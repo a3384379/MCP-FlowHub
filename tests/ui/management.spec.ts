@@ -136,7 +136,15 @@ test("run detail supports loading, retry, sparse history and return to the list"
   await page.route(/\/api\/v1\/runs\/historical-run\?after=/, async (route) => {
     await waiting;
     const response = responseStatus === 200
-      ? { data: { runId, workflowId: "旧版工作流", state: "SUCCEEDED" } }
+      ? { data: {
+          runId,
+          workflowId: "旧版工作流",
+          state: "SUCCEEDED",
+          artifacts: [
+            { id: "historical-log", nodeId: "old-log", mimeType: "application/json" },
+            { id: "historical-attachment", mimeType: "text/plain" },
+          ],
+        } }
       : { error: { message: "运行数据暂时不可用。" } };
     await route.fulfill({ status: responseStatus, json: response });
   });
@@ -149,7 +157,8 @@ test("run detail supports loading, retry, sparse history and return to the list"
     await page.getByRole("button", { name: "重试读取运行详情" }).click();
     await expect(page.getByRole("heading", { name: "旧版工作流" })).toBeVisible();
     await expect(page.getByText("快照哈希未记录")).toBeVisible();
-    await expect(page.getByText("尚未收集到证据。")).toBeVisible();
+    await expect(page.getByText("生成步骤 · old-log", { exact: true })).toBeVisible();
+    await expect(page.getByText("生成步骤 · 未记录", { exact: true })).toBeVisible();
     const listUrl = /\/api\/v1\/runs\?limit=/;
     await page.route(listUrl, (route) => route.fulfill({
       status: 503,
