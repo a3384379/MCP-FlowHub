@@ -66,7 +66,7 @@ type Step = {
 const terminalEvents: Record<string, readonly string[]> = {
   SUCCEEDED: ["RUN_SUCCEEDED"],
   FAILED: ["RUN_FAILED", "CHECKPOINT_EXPIRED", "HOST_TOOL_FAILED", "HOST_PLUGIN_FAILED"],
-  OUTCOME_UNKNOWN: ["RUN_OUTCOME_UNKNOWN", "HOST_TOOL_FAILED", "HOST_PLUGIN_FAILED"],
+  OUTCOME_UNKNOWN: ["RUN_OUTCOME_UNKNOWN", "OUTCOME_UNKNOWN", "HOST_TOOL_FAILED", "HOST_PLUGIN_FAILED"],
   CANCELLED: ["RUN_CANCELLED"],
   REJECTED: ["RUN_REJECTED"],
 };
@@ -203,12 +203,13 @@ export function buildRunTrace(run: TraceRun) {
     const [bSeq, bTie] = positions.get(b.id) ?? [Infinity, 0];
     return aSeq === bSeq ? aTie - bTie : aSeq - bSeq;
   });
-  const exception = current?.events.findLast(event => event.errorCode);
+  const failureCode = run.waitingReason ?? current?.errorCode;
+  const exception = current?.events.findLast(event => event.errorCode === failureCode);
   return {
     steps: ordered,
     events,
     current,
-    failureCode: exception?.errorCode ?? run.waitingReason ?? current?.errorCode,
+    failureCode,
     failurePhase: exception?.phase,
     elapsedMs: elapsed(start, timestamp(end?.createdAt)),
     artifactCount: artifactList.length,

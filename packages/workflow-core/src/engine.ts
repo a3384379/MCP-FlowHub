@@ -206,7 +206,7 @@ export class Engine {
           run.steps[run.current] = run.state;
           run.errorCode = "LEGACY_WORKFLOW_RETIRED";
           delete run.checkpoint;
-          this.save(run, "LEGACY_WORKFLOW_RETIRED", run.current);
+          this.save(run, "LEGACY_WORKFLOW_RETIRED", run.current, { errorCode: run.errorCode, phase: "before_node" });
         });
         continue;
       }
@@ -224,6 +224,7 @@ export class Engine {
           run.revision++;
           this.repo.put("runs", run.id, run);
           this.repo.event(run.id, "OUTCOME_UNKNOWN", {
+            nodeId: run.current, errorCode: run.errorCode, phase: "tool_call",
             reason: "Interrupted after dispatch; no exactly-once assumption.",
           });
         });
@@ -655,7 +656,7 @@ export class Engine {
         run.state = run.steps[checkpoint.nodeId] = "FAILED";
         run.errorCode = "CHECKPOINT_EXPIRED";
         delete run.checkpoint;
-        this.save(run, "CHECKPOINT_EXPIRED", checkpoint.nodeId);
+        this.save(run, "CHECKPOINT_EXPIRED", checkpoint.nodeId, { errorCode: run.errorCode, phase: "wait_for_host" });
       }
     });
     return true;
@@ -797,7 +798,7 @@ export class Engine {
       ...(submission?.evidenceRefs?.length ? { evidenceRefs: submission.evidenceRefs } : {}),
       ...(artifactId ? { artifactId } : {}),
       ...(checkpoint.hostClaim ? { claimedAt: checkpoint.hostClaim.claimedAt } : {}),
-      ...(errorCode ? { errorCode } : {}),
+      ...(errorCode ? { errorCode, phase: "host_dispatch" } : {}),
       receivedAt: now(),
     };
     run.hostReported ??= {};
@@ -1039,6 +1040,7 @@ export class Engine {
           r.revision++;
           this.repo.put("runs", r.id, r);
           this.repo.event(r.id, "CANCEL_REQUESTED", {
+            state: r.state,
             reason: String(args.reason),
           });
         }
@@ -1300,12 +1302,15 @@ export class Engine {
     // The styled document can be reproduced on demand if its layout would
     // exceed the archive budget for a previously valid report.
     const fits = this.canStoreArtifact(r, Buffer.byteLength(html));
-    this.storeArtifact(r, n.id, fits ? html : legacyReportHtml(text), "text/html", {
+    const formatted = this.storeArtifact(r, n.id, fits ? html : legacyReportHtml(text), "text/html", {
       ...verification,
       sourceMarkdownArtifact: markdown.id,
       ...(fits ? { reportRenderer } : {}),
     });
     r.reportArchived = true;
+    this.repo.event(r.id, "REPORT_ARCHIVED", {
+      nodeId: n.id, artifactIds: [markdown.id, formatted.id], skillExecution,
+    });
   }
   private renderReport(r: Json, n: Node) {
     const input = mappings(n.config.inputMappings, r.inputs, this.operationalOutputs(r)),
@@ -1477,11 +1482,11 @@ export class Engine {
       (e: Json) => e.source === nodeId && e.port === port,
     )?.target;
   }
-  private save(r: Json, type: string, nodeId?: string) {
+  private save(r: Json, type: string, nodeId?: string, payload: Json = {}) {
     r.revision++;
     r.updatedAt = now();
     this.repo.put("runs", r.id, r);
-    this.repo.event(r.id, type, nodeId ? { nodeId } : {});
+    this.repo.event(r.id, type, { ...payload, ...(nodeId ? { nodeId } : {}) });
   }
   private retryLimit(r: Json, code: string, details: Json) {
     if (r.state !== "RUNNING" || !["TOOL_FAILED", "TOOL_TIMEOUT"].includes(code)) return 0;
@@ -1553,8 +1558,10 @@ export class Engine {
   private async execute(runId: string) {
     let r = this.repo.get("runs", runId);
     let activeStarted: number | undefined;
+    let phase = "before_node";
     try {
       while (!this.stopped && r && ["QUEUED", "RUNNING"].includes(r.state)) {
+        phase = "before_node";
         const w: Workflow = r.snapshot.workflow,
           n = w.nodes.find((n) => n.id === r.current)!;
         ensure(
@@ -1574,6 +1581,7 @@ export class Engine {
         r.state = "RUNNING";
         r.nodeExecutions++;
         if (n.type === "agent_task") {
+          phase = "prepare_handoff";
           ensure(
             !this.vault.locked,
             "CREDENTIAL_LOCKED",
@@ -1630,43 +1638,26 @@ export class Engine {
           return;
         }
         if (n.type === "condition") {
+          phase = "evaluate_condition";
           const selected = condition(n.config.expression, r.inputs, this.operationalOutputs(r));
-          const reachable = (start: string) => {
-            const seen = new Set<string>();
-            const visit = (nodeId: string) => {
-              if (seen.has(nodeId)) return;
-              seen.add(nodeId);
-              for (const edge of w.edges.filter(
-                (edge) => edge.source === nodeId,
-              ))
-                visit(edge.target);
-            };
-            visit(start);
-            return seen;
-          };
-          const chosen = reachable(
-            this.next(r, n.id, selected ? "true" : "false"),
-          );
-          for (const rejected of reachable(
-            this.next(r, n.id, selected ? "false" : "true"),
-          )) {
-            if (!chosen.has(rejected) && r.steps[rejected] === "PENDING") {
-              r.steps[rejected] = "SKIPPED";
-              if (w.nodes.find(node => node.id === rejected)?.config.businessVerification) {
-                r.businessResults ??= {};
-                r.businessResults[rejected] = {
-                  state: "skipped", branch: { conditionNodeId: n.id, selectedPort: selected ? "true" : "false" },
-                };
-              }
+          const selectedPort = selected ? "true" : "false";
+          const skippedNodeIds = unselectedBranchNodes(w.edges, n.id, selectedPort)
+            .filter(id => r.steps[id] === "PENDING");
+          for (const id of skippedNodeIds) {
+            r.steps[id] = "SKIPPED";
+            if (w.nodes.find(node => node.id === id)?.config.businessVerification) {
+              r.businessResults ??= {};
+              r.businessResults[id] = { state: "skipped", branch: { conditionNodeId: n.id, selectedPort } };
             }
           }
           this.storeOutput(r, n.id, selected);
           r.steps[n.id] = "SUCCEEDED";
-          r.current = this.next(r, n.id, selected ? "true" : "false");
-          this.save(r, "CONDITION_SELECTED", n.id);
+          r.current = this.next(r, n.id, selectedPort);
+          this.save(r, "CONDITION_SELECTED", n.id, { selectedPort, skippedNodeIds });
           continue;
         }
         if (n.type === "mcp_tool") {
+          phase = "prepare_tool";
           const binding = r.snapshot.bindings.find(
               (b: Json) => b.id === w.bindings[n.config.bindingKey],
             ),
@@ -1682,7 +1673,7 @@ export class Engine {
           };
           r.steps[n.id] = "RUNNING";
           if(w.schemaVersion==="flowhub.workflow/v2")this.repo.event(r.id,"TOOL_LIMIT_ENFORCEMENT",{nodeId:n.id,status:n.config.rowLimitArgument?"native_argument":"unsupported",argumentPointer:n.config.rowLimitArgument??null,effectiveLimit:n.config.rowLimitArgument?get(args,n.config.rowLimitArgument):null,postResultRowBudget:Math.min(w.budgets.maxRows,binding.maxRows)});
-          this.save(r, "TOOL_PREPARING", n.id);
+          this.save(r, "TOOL_PREPARING", n.id, { attempt: attempt.attempt });
           const started = Date.now();
           activeStarted = started;
           const timeout = Math.min(
@@ -1728,8 +1719,9 @@ export class Engine {
                 current.toolCalls++;
                 current.dispatch = attempt.id;
                 this.repo.insert("attempts", attempt.id, attempt);
-                this.save(current, "TOOL_DISPATCH", n.id);
+                this.save(current, "TOOL_DISPATCH", n.id, { attempt: attempt.attempt });
                 r = current;
+                phase = "tool_call";
               }),
             );
           } catch (error) {
@@ -1737,6 +1729,7 @@ export class Engine {
             r = latest;
             throw error;
           }
+          phase = "record_result";
           const latest = this.repo.get("runs", r.id);
           r = latest;
           r.activeMs += Date.now() - started;
@@ -1810,13 +1803,15 @@ export class Engine {
             r.steps[n.id] = "SUCCEEDED";
             if (r.state === "CANCEL_REQUESTED") r.state = "CANCELLED";
             else r.current = this.next(r, n.id);
-            this.save(r, "TOOL_SUCCEEDED", n.id);
+            this.save(r, "TOOL_SUCCEEDED", n.id, { attempt: attempt.attempt, state: r.state });
           });
           this.releaseDatabase(r.id);
           continue;
         }
+        phase = "execute_node";
         if (n.type === "input") this.storeOutput(r, n.id, r.inputs);
         if (n.type === "report_template") {
+          phase = "archive_report";
           const payload = {
             reportMarkdown: this.renderReport(r, n),
             evidenceRefs: this.evidenceIds(r.id),
@@ -1886,7 +1881,7 @@ export class Engine {
         r.retryCounts = { ...(r.retryCounts ?? {}), [r.current]: retryCount + 1 };
         r.steps[r.current] = "PENDING";
         delete r.errorCode;
-        this.save(r, "TOOL_FAILED", r.current);
+        this.save(r, "TOOL_FAILED", r.current, { errorCode: e.code, phase, attempt: retryCount + 1 });
         this.repo.event(r.id, "TOOL_RETRY_SCHEDULED", {
           nodeId: r.current, errorCode: e.code, attempt: retryCount + 2, backoffMs,
         });
@@ -1931,7 +1926,7 @@ export class Engine {
         });
       }
       r.steps[r.current] = r.state === "BLOCKED" ? "PENDING" : r.state;
-      this.save(r, "RUN_" + r.state, r.current);
+      this.save(r, "RUN_" + r.state, r.current, { errorCode: e.code, phase });
     } finally {
       this.releaseDatabase(runId);
     }

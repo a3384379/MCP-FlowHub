@@ -58,14 +58,19 @@ function EventRows({ events, raw = false }: { events: TraceEvent[]; raw?: boolea
             {Number.isFinite(at) ? fullTime.format(at) : "时间未记录"}
           </time>
         </div>
-        {(event.phase || event.errorCode || event.attempt || event.reason || event.artifactIds?.length) && (
+        {(event.phase || event.errorCode || event.attempt || event.reason || event.artifactIds?.length ||
+          event.artifactId || event.selectedPort || event.state === "CANCELLED") && (
           <small>
             {[
+              event.selectedPort && ("选择「" + (event.selectedPort === "true" ? "是" : "否") + "」"),
+              !!event.skippedNodeIds?.length && ("跳过 " + event.skippedNodeIds.join("、")),
               event.phase && (phaseLabels[event.phase] ?? event.phase),
               event.errorCode,
               event.attempt && ("第 " + event.attempt + " 次"),
               typeof event.backoffMs === "number" && ("等待 " + formatMs(event.backoffMs)),
               event.reason,
+              event.state === "CANCELLED" && "已取消",
+              event.artifactId,
               event.artifactIds?.join("、"),
             ].filter(Boolean).join(" · ")}
           </small>
@@ -90,7 +95,7 @@ export function RunTrace({
   useEffect(() => {
     const row = highlighted ? rows.current.get(highlighted) : undefined;
     if (row) row.open = true;
-  }, [highlighted]);
+  }, [highlighted, run.state]);
 
   const completed = trace.steps.filter(step => step.state === "SUCCEEDED").length;
   const skipped = trace.steps.filter(step => step.state === "SKIPPED").length;
@@ -101,7 +106,7 @@ export function RunTrace({
     <h2>执行过程</h2>
     <div className="run-trace-context">
       {run.state === "SUCCEEDED" && <p>
-        已完成{trace.elapsedMs !== undefined ? " · 用时 " + formatMs(trace.elapsedMs) : ""}
+        已完成 · {trace.elapsedMs !== undefined ? "用时 " + formatMs(trace.elapsedMs) : "耗时未记录"}
         {trace.steps.length > 0 && " · " + completed + " 个完成，" + skipped + " 个跳过"}
       </p>}
       {run.state === "WAITING_AGENT" && <p className="run-trace-focus">
@@ -134,10 +139,12 @@ export function RunTrace({
           step.artifacts.find(artifact => artifact.verification?.skillExecution)?.verification?.skillExecution;
         const reports = step.archive?.artifactIds?.length ?? step.artifacts.filter(artifact =>
           artifact.mimeType === "text/markdown" || artifact.mimeType === "text/html").length;
-        const failure = step.errorCode ?? (isCurrent && executableOutcome ? trace.failureCode : undefined);
+        const failure = isCurrent && executableOutcome ? trace.failureCode
+          : step.state !== "SUCCEEDED" ? step.errorCode : undefined;
         const caption = [
           step.branch && ("选择「" + (step.branch.selectedPort === "true" ? "是" : "否") + "」" +
             (branchNames.length > 0 ? " · 跳过「" + branchNames.join("」「") + "」" : "")),
+          !step.branch && step.events.some(event => event.type === "CONDITION_SELECTED") && "分支结果未记录",
           step.state === "SKIPPED" && (step.skippedBy
             ? "由「" + (stepTitles.get(step.skippedBy.nodeId) ?? step.skippedBy.nodeId) + "」的「" +
               (step.skippedBy.selectedPort === "true" ? "是" : "否") + "」分支跳过"

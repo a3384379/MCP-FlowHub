@@ -3492,7 +3492,7 @@ function App() {
                       <ExecutionEvidence evidence={run.validationEvidence} hostResult={run.hostResultReceived} synthetic={run.syntheticExecution} />
                       <button onClick={openAssistant}>使用助手解释当前运行</button>
                       <p>聊天会附带当前运行，工具结果与来源可按轮次展开查看。</p>
-                      <small>
+                      <small className="run-evidence-technical">
                         revision {run.revision} · {typeof run.snapshotHash === "string"
                           ? <code>{run.snapshotHash}</code> : "快照哈希未记录"}
                       </small>

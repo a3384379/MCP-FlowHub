@@ -212,7 +212,7 @@ test("automatic incident run has no approval controls and a restricted host comp
     await expect(page.locator(".artifact")).toHaveCount(4);
     const completed = await status();
     const trace = page.getByRole("region", { name: "执行过程" });
-    await expect(trace.getByText(/选择「是」/)).toBeVisible();
+    await expect(trace.locator("#run-step-need_db > summary")).toContainText("选择「是」");
     await expect(trace.getByText(/查看 4 个产物/)).toBeVisible();
     const logArtifact = page.locator(".artifact").filter({ hasText: completed.artifacts[0].id });
     await logArtifact.getByRole("button", { name: "定位生成步骤" }).click();
@@ -320,6 +320,7 @@ test("run details distinguish failure and cancellation without obsolete action b
   await expect(page.locator(".run-summary")).toContainText("失败");
   await expect(page.locator(".run-trace-focus")).toContainText("BUDGET_EXCEEDED");
   await expect(page.locator(".run-trace-focus")).toContainText("超过执行预算");
+  await expect(page.locator(".run-trace-focus")).toContainText("步骤启动前");
   const cancelled = await api("/runs", "POST", {
     workflowId: source.workflowId,
     version: source.version,

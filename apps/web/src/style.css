@@ -710,7 +710,30 @@ dd {
   overflow-wrap: anywhere;
 }
 .run-trace-step > summary {
+  display: grid;
+  grid-template-columns: 12px minmax(0, 1fr);
+  column-gap: 5px;
+  list-style: none;
   cursor: pointer;
+}
+.run-trace-step > summary::-webkit-details-marker {
+  display: none;
+}
+.run-trace-step > summary::before {
+  content: "";
+  grid-column: 1;
+  grid-row: 1;
+  align-self: center;
+  justify-self: center;
+  border-left: 5px solid var(--muted);
+  border-top: 4px solid transparent;
+  border-bottom: 4px solid transparent;
+}
+.run-trace-step[open] > summary::before {
+  transform: rotate(90deg);
+}
+.run-trace-step > summary > * {
+  grid-column: 2;
 }
 .run-trace-line {
   display: flex;
@@ -795,17 +818,26 @@ dd {
   font-size: 11px;
 }
 .run-artifact {
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  row-gap: 8px;
 }
 .run-artifact-meta {
-  flex: 1;
-  min-width: 0;
   overflow-wrap: anywhere;
 }
 .run-artifact-actions {
+  grid-column: 2;
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+}
+.run-artifact-actions button {
+  margin-left: 0;
+}
+.run-evidence-technical {
+  display: block;
+  overflow-wrap: anywhere;
 }
 .report-preview {
   display: block;
