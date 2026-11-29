@@ -3246,7 +3246,7 @@ function App() {
                   <table>
                     <thead>
                       <tr>
-                        <th>运行 / 工作流</th>
+                        <th>工作流 / 运行</th>
                         <th>环境</th>
                         <th>状态</th>
                         <th>时间</th>
@@ -3257,8 +3257,9 @@ function App() {
                       {runs.map((r) => (
                         <tr key={r.id}>
                           <td>
-                            <strong>{r.workflowId}</strong>
+                            <strong>{r.workflowName ?? r.workflowId ?? "工作流未记录"}</strong>
                             <small>
+                              {r.workflowName && r.workflowId && r.workflowName !== r.workflowId && `${r.workflowId} · `}
                               {r.id.slice(0, 24)}… · v{r.version}
                             </small>
                           </td>
@@ -3330,7 +3331,7 @@ function App() {
               <>
                 <PageHead
                   eyebrow="RUN DETAIL"
-                  title={run.workflowId ?? "运行详情"}
+                  title={run.workflowName ?? run.workflowId ?? "运行详情"}
                   text={run.version ? run.runId + " · v" + run.version : run.runId}
                 >
                   <button onClick={() => navigate("/runs")}>返回运行记录</button>

@@ -69,8 +69,9 @@ test("passwordless workspace, six pages, real flow canvas, save/validate, start 
     .getByRole("dialog")
     .getByRole("button", { name: "确认", exact: true })
     .click();
+  const workflowName = "试运行问题排查与报告（模拟样例）";
   await expect(
-    page.getByRole("heading", { name: "incident-staging", exact: true }),
+    page.getByRole("heading", { name: workflowName, exact: true }),
   ).toBeVisible();
   await expect(
     page.getByRole("heading", { name: /plan · 宿主待办/ }),
@@ -97,8 +98,9 @@ test("passwordless workspace, six pages, real flow canvas, save/validate, start 
   const runId = runPath.split("/").at(-1)!;
   expect(instruction).toContain(runId);
   await page.getByRole("button", { name: "返回运行记录" }).click();
-  await page.getByRole("row").filter({ hasText: runId.slice(0, 24) })
-    .getByRole("button", { name: "查看详情 →" }).click();
+  const record = page.getByRole("row").filter({ hasText: runId.slice(0, 24) });
+  await expect(record.getByText(workflowName, { exact: true })).toBeVisible();
+  await record.getByRole("button", { name: "查看详情 →" }).click();
   await expect(page).toHaveURL(runPath);
   await expect(page.locator(".artifact")).toHaveCount(1);
   const previewUrl = /\/api\/v1\/runs\/[^/]+\/artifacts\/[^/?]+\?offset=0/;
