@@ -74,7 +74,7 @@ test("passwordless workspace, six pages, real flow canvas, save/validate, start 
     page.getByRole("heading", { name: workflowName, exact: true }),
   ).toBeVisible();
   await expect(
-    page.getByRole("heading", { name: /plan · 宿主待办/ }),
+    page.getByRole("heading", { name: "分析日志与查询意图 · 宿主待办" }),
   ).toBeVisible({ timeout: 20000 });
   await expect(
     page.getByRole("button", { name: "手动提交", exact: true }),
@@ -206,6 +206,10 @@ test("completed run drains its timeline and only refreshes again on request", as
     } } });
   });
   await page.goto("/runs/" + runId);
+  const originalEvents = page.getByText(/原始事件 · \d+ 条/);
+  await expect(originalEvents).toBeVisible();
+  await expect(page.getByText("TEST_EVENT_1", { exact: true })).toBeHidden();
+  await originalEvents.click();
   await expect(page.getByText("TEST_EVENT_2", { exact: true })).toBeVisible();
   await page.waitForTimeout(2400); // Longer than the old terminal polling interval.
   expect(cursors).toEqual([0, 1]);
@@ -223,6 +227,7 @@ test("completed run drains its timeline and only refreshes again on request", as
   } finally {
     release();
   }
+  await originalEvents.click();
   await expect(page.getByText("TEST_EVENT_2", { exact: true })).toBeVisible();
 });
 

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { downloadBlob } from "../../shared/download";
 import { RunBusinessOutcome } from "./RunOutcome";
+import { revealRunItem, runArtifactAnchor, runStepAnchor } from "./run-trace";
 import type { BusinessSummary } from "../../../../../packages/contracts/src/business-verification";
 
 type ArtifactSummary = {
@@ -204,7 +205,7 @@ export function RunArtifacts({
   const stepTitles = new Map(steps.map(({ nodeId, title }) => [nodeId, title]));
   return (
     <section className="panel">
-      <h2>
+      <h2 id="run-artifacts" tabIndex={-1}>
         证据与报告 <small>{artifacts.length} 个</small>
       </h2>
       {!artifacts.length && <p>尚未收集到证据。</p>}
@@ -218,7 +219,7 @@ export function RunArtifacts({
           artifact.expiresAt <= Date.now();
         return (
           <div key={artifact.id}>
-            <div className="artifact run-artifact">
+            <div className="artifact run-artifact" id={runArtifactAnchor(artifact.id)} tabIndex={-1}>
               <span aria-hidden="true">
                 {artifact.mimeType === "text/markdown" ? "▧" : "▤"}
               </span>
@@ -233,6 +234,11 @@ export function RunArtifacts({
                 {expired && <small>附件已过期</small>}
               </div>
               <div className="run-artifact-actions">
+                {artifact.nodeId && (
+                  <button onClick={() => revealRunItem(runStepAnchor(artifact.nodeId!))}>
+                    定位生成步骤
+                  </button>
+                )}
                 <button
                   disabled={expired && !selected}
                   aria-expanded={!!selected}

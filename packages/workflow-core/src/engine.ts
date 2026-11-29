@@ -40,6 +40,7 @@ import { businessSummary, classifyBusinessOutput } from "./business-verification
 import { businessStateLabel } from "../../contracts/src/business-verification.js";
 import { workflowRequirements } from "../../contracts/src/workflow-requirements.js";
 import { freezePluginTask, pluginOutput, validatePluginInputs } from "./host-plugin.js";
+import { unselectedBranchNodes } from "./branch-paths.js";
 export class Engine {
   private busy = new Set<string>();
   private pending = new Set<string>();
@@ -720,7 +721,7 @@ export class Engine {
     this.expireCheckpoint(run);
     return run;
   }
-  status(runId: string, owner = "execution", after = 0, limit = 50) {
+  status(runId: string, owner = "execution", after = 0, limit = 50, includeTrace = false) {
     const { run: r, summary, outputsAvailable } = this.runStatus(runId, owner, "full");
     const attemptsByNode = new Map<string, { durationMs: number; errorCode?: string }>();
     for (const attempt of this.repo.attemptsForRun(r.id)) {
@@ -730,12 +731,26 @@ export class Engine {
         errorCode: attempt.errorCode,
       });
     }
+    const outputs = outputsAvailable ? this.operationalOutputs(r) : undefined;
+    const workflow: Workflow | undefined = r.snapshot?.workflow;
     return {
       ...summary,
       steps: r.steps,
       events: this.repo.events(r.id, after, limit),
       inputs: r.inputs,
-      outputs: outputsAvailable ? this.operationalOutputs(r) : undefined,
+      outputs,
+      ...(includeTrace && Array.isArray(workflow?.edges) && Array.isArray(workflow.nodes) ? {
+        traceBranches: workflow.nodes.flatMap(node => {
+          const selection = outputs?.[node.id];
+          if (node.type !== "condition" || typeof selection !== "boolean") return [];
+          const selectedPort = selection ? "true" : "false";
+          return [{
+            nodeId: node.id, selectedPort,
+            skippedNodeIds: unselectedBranchNodes(workflow.edges, node.id, selectedPort)
+              .filter(id => r.steps?.[id] === "SKIPPED"),
+          }];
+        }),
+      } : {}),
       outputAvailability: outputsAvailable ? "AVAILABLE" : "VAULT_LOCKED",
       nodeDetails: (r.snapshot?.workflow?.nodes ?? []).map((node: Node) => {
         const attempts = attemptsByNode.get(node.id);

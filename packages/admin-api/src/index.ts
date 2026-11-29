@@ -1014,7 +1014,7 @@ export async function registerAdmin(
     const runId = param(req),
       { after, limit } = eventPageQuery(req.query);
     const runOwner = owner(runId);
-    const status = engine.status(runId, runOwner, after, limit);
+    const status = engine.status(runId, runOwner, after, limit, true);
     return data({
       ...status,
       hostIdentityLabel: runOwner === "execution" ? "本机个人编排身份"
