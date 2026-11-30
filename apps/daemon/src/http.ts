@@ -8,7 +8,7 @@ import {
   toNodeHandler,
   type NodeIncomingMessageLike,
 } from "@modelcontextprotocol/node";
-import { tokenMatches } from "./local-config.js";
+import { bootAuthorizationToken, tokenMatches } from "./local-config.js";
 
 export const WEB_POLICY = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
@@ -17,6 +17,7 @@ export function createLocalHttp(
   factory: (subject: string, codexSidebar: boolean) => McpServer,
   token: string,
   authorize?: (header: string | undefined) => string | undefined,
+  bootId?: string,
 ) {
   const app = Fastify({
     logger: false,
@@ -58,10 +59,16 @@ export function createLocalHttp(
     url: "/mcp",
     // Bind authentication to the matched route, including encoded/absolute URLs.
     onRequest: async (request, reply) => {
-      const personal = tokenMatches(request.headers.authorization, token);
+      const expectedBoot = request.headers["x-flowhub-expected-boot"];
+      if (expectedBoot !== undefined && expectedBoot !== bootId)
+        return reply.code(412).send({
+          error: { code: "DAEMON_ENDPOINT_CHANGED", message: "The FlowHub daemon restarted before this request." },
+        });
+      const expectedToken = bootId && expectedBoot !== undefined ? bootAuthorizationToken(token, bootId) : token;
+      const personal = tokenMatches(request.headers.authorization, expectedToken);
       const subject = personal
         ? "execution"
-        : authorize?.(request.headers.authorization);
+        : expectedBoot === undefined ? authorize?.(request.headers.authorization) : undefined;
       if (!subject)
         return reply.code(401).send({
           error: {

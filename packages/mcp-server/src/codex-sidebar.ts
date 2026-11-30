@@ -29,8 +29,11 @@ export function sidebarInputSchema(search: Record<string, unknown>) {
   };
 }
 
-export function sidebarOpened(workflows: { items: unknown[]; hasMore: boolean }) {
-  return { ...result({ opened: true }), _meta: { "flowhub/workflows": workflows } };
+export function sidebarOpened(workflows: { items: unknown[]; hasMore: boolean }, workspaceUrl?: string) {
+  return { ...result({ opened: true }), _meta: {
+    "flowhub/workflows": workflows,
+    ...(workspaceUrl && { "flowhub/workspace-url": workspaceUrl }),
+  } };
 }
 
 export function registerSidebarResource(
@@ -43,8 +46,8 @@ export function registerSidebarResource(
   }, readSidebar);
 }
 
-export function renderSidebarResource(origin: string): ReadResourceResult {
-  if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(origin)) throw new Error("Expected a loopback workspace origin.");
+export function renderSidebarResource(origin?: string, issue?: { code: string; message: string }): ReadResourceResult {
+  if (origin && !/^http:\/\/127\.0\.0\.1:\d+$/.test(origin)) throw new Error("Expected a loopback workspace origin.");
   let script = "";
   try {
     script = readFileSync(join(projectRoot, "web-dist/mcp-app/sidebar.js"), "utf8")
@@ -52,11 +55,16 @@ export function renderSidebarResource(origin: string): ReadResourceResult {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
+  const escape = (value: string) => value.replaceAll("&", "&amp;").replaceAll('"', "&quot;")
+    .replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+  const diagnostic = issue ? escape(`${issue.code} · ${issue.message}`) : "";
   const text = `<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>FlowHub</title></head>
-<body data-workspace="${origin}/" data-version="${VERSION}">
-<main><h1>FlowHub</h1><a href="${origin}/" target="_blank" rel="noopener noreferrer">在浏览器打开完整管理页</a></main>
+<body data-workspace="${origin ? origin + "/" : ""}" data-connection-error="${diagnostic}" data-version="${VERSION}">
+<main><h1>FlowHub</h1>${origin
+    ? `<a href="${origin}/" target="_blank" rel="noopener noreferrer">在浏览器打开完整管理页</a>`
+    : `<p role="status">${diagnostic || "FlowHub 后台暂不可用。"}</p>`}</main>
 ${script ? "<script>" + script + "</script>" : ""}</body></html>`;
   return {
     contents: [{

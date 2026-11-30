@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readdir, rm, readFile, stat, access, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rename, rm, readFile, stat, access, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { execFile, spawn } from "node:child_process";
@@ -12,6 +12,33 @@ import Database from "better-sqlite3";
 import { startDaemon } from "../../apps/daemon/src/index.js";
 import { acquireLock, readEndpoint } from "../../apps/daemon/src/local-config.js";
 import { localHttpTransport } from "../../packages/mcp-connectors/src/index.js";
+
+const lockModule = new URL("../../apps/daemon/src/local-config.js", import.meta.url).href;
+
+async function interruptLockPublication(dir: string, boundary: "before-write" | "after-link") {
+  const child = spawn(process.execPath, ["--input-type=module", "-e", `
+    import fs from 'node:fs/promises';
+    import { syncBuiltinESMExports } from 'node:module';
+    const [module, dir, boundary] = process.argv.slice(1);
+    if (boundary === 'before-write') {
+      const open = fs.open;
+      fs.open = async (...args) => {
+        await open(...args);
+        process.exit(75);
+      };
+    } else {
+      const link = fs.link;
+      fs.link = async (...args) => {
+        await link(...args);
+        process.exit(75);
+      };
+    }
+    syncBuiltinESMExports();
+    await (await import(module)).acquireLock(dir);
+  `, lockModule, dir, boundary], { stdio: "ignore", windowsHide: true });
+  assert.deepEqual(await once(child, "exit"), [75, null]);
+  return child.pid;
+}
 
 test("ENV-02/07: WAL persists across restart in Chinese/space paths; duplicate daemon rejected", async (t) => {
   const dataDir = await mkdtemp(join(tmpdir(), "合成 FlowHub data "));
@@ -50,8 +77,11 @@ test("stale daemon lock admits only one contender and leaves unverifiable locks 
   const dir = await mkdtemp(join(tmpdir(), "flowhub crash lock "));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const path = join(dir, "daemon.lock");
+  await writeFile(path, "");
+  await assert.rejects(acquireLock(dir), /DAEMON_LOCK_UNVERIFIED: Lock record cannot be verified/);
+  assert.equal(await readFile(path, "utf8"), "");
   await writeFile(path, '{"pid":null}');
-  await assert.rejects(acquireLock(dir), /DAEMON_ALREADY_RUNNING/);
+  await assert.rejects(acquireLock(dir), /DAEMON_LOCK_UNVERIFIED/);
   assert.equal(await readFile(path, "utf8"), '{"pid":null}');
 
   const departed = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
@@ -67,6 +97,90 @@ test("stale daemon lock admits only one contender and leaves unverifiable locks 
     assert.equal(JSON.parse(await readFile(path, "utf8")).pid, process.pid);
   } finally {
     await Promise.all(winners.map(winner => winner.value()));
+  }
+  await assert.rejects(access(path), { code: "ENOENT" });
+});
+
+test("a process crash during lock publication leaves no canonical partial record", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "flowhub lock publication "));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, "daemon.lock");
+  await interruptLockPublication(dir, "before-write");
+  await assert.rejects(access(path), { code: "ENOENT" });
+  const [abandoned, ...extra] = await readdir(dir);
+  assert.match(abandoned ?? "", /^daemon\.lock\.pending-[a-f0-9]{32}$/);
+  assert.equal(extra.length, 0);
+  assert.equal(await readFile(join(dir, abandoned!), "utf8"), "");
+  await (await acquireLock(dir))();
+
+  const departed = await interruptLockPublication(dir, "after-link");
+  const record = JSON.parse(await readFile(path, "utf8"));
+  assert.equal(record.pid, departed);
+  assert.equal((await stat(path)).nlink, 2);
+  const pending = `${path}.pending-${record.id}`;
+  const unrelatedLink = join(dir, "unrelated hard link");
+  await rename(pending, unrelatedLink);
+  await assert.rejects(acquireLock(dir), /DAEMON_LOCK_UNVERIFIED: Lock record cannot be verified/);
+  assert.equal((await stat(path)).nlink, 2);
+  await rename(unrelatedLink, pending);
+  const release = await acquireLock(dir);
+  try {
+    assert.equal(JSON.parse(await readFile(path, "utf8")).pid, process.pid);
+    assert.equal((await stat(path)).nlink, 1);
+    await assert.rejects(access(pending), { code: "ENOENT" });
+  } finally {
+    await release();
+  }
+  assert.deepEqual(await readdir(dir), [abandoned]);
+});
+
+test("verified process birth resolves a reused PID while legacy and active owners remain locked", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "flowhub reused PID "));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, "daemon.lock");
+  const release = await acquireLock(dir);
+  const record = JSON.parse(await readFile(path, "utf8"));
+  await release();
+  const earlierBirth = {
+    darwin: "darwin:Thu Jan  1 00:00:00 1970",
+    linux: `${String(record.processBirth).split(":").slice(0, 2).join(":")}:0`,
+    win32: "win32:116444736000000000",
+  }[process.platform as "darwin" | "linux" | "win32"];
+  assert.match(record.processBirth, new RegExp(`^${process.platform}:`));
+  assert.notEqual(record.processBirth, earlierBirth);
+  const oldTime = { ...record, createdAt: "1970-01-01T00:00:00.000Z" };
+  for (const owner of [oldTime, { ...oldTime, processBirth: undefined }]) {
+    const contents = JSON.stringify(owner);
+    await writeFile(path, contents);
+    await assert.rejects(acquireLock(dir), /DAEMON_ALREADY_RUNNING/);
+    assert.equal(await readFile(path, "utf8"), contents);
+  }
+  await writeFile(path, JSON.stringify({ ...oldTime, processBirth: earlierBirth }));
+  const releaseSuccessor = await acquireLock(dir);
+  try {
+    const successor = JSON.parse(await readFile(path, "utf8"));
+    assert.equal(successor.pid, process.pid);
+    assert.equal(successor.processBirth, record.processBirth);
+    assert.notEqual(successor.id, record.id);
+  } finally {
+    await releaseSuccessor();
+  }
+  await assert.rejects(access(path), { code: "ENOENT" });
+});
+
+test("lock release leaves a replacement inode and supports repeated calls", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "flowhub replaced lock "));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, "daemon.lock");
+  const release = await acquireLock(dir);
+  await rename(path, join(dir, "original lock"));
+  const successor = await acquireLock(dir);
+  try {
+    const contents = await readFile(path, "utf8");
+    await Promise.all([release(), release()]);
+    assert.equal(await readFile(path, "utf8"), contents);
+  } finally {
+    await Promise.all([successor(), successor()]);
   }
   await assert.rejects(access(path), { code: "ENOENT" });
 });

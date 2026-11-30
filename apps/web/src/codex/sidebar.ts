@@ -39,10 +39,10 @@ document.body.innerHTML = `
 <header>
   <div class="brand"><span aria-hidden="true">F</span><h1>FlowHub</h1></div>
   <nav aria-label="工作区">
-    <button id="workflows-tab" aria-current="page">工作流</button>
-    <button id="capabilities-tab">能力目录</button>
+    <button id="workflows-tab" aria-current="page" disabled>工作流</button>
+    <button id="capabilities-tab" disabled>能力目录</button>
   </nav>
-  <div class="management-entry">
+  <div id="management-entry" class="management-entry" hidden>
     <a id="open-web" target="_blank" rel="noopener noreferrer">打开完整管理页 ↗</a>
     <button id="copy-web" type="button">复制本机地址</button>
   </div>
@@ -112,9 +112,21 @@ function row(text: string) {
 const connected = element("connection");
 const retry = element<HTMLButtonElement>("retry");
 const fallback = element<HTMLAnchorElement>("open-web");
-fallback.href = document.body.dataset.workspace!;
 const workspaceUrl = element<HTMLInputElement>("workspace-url");
-workspaceUrl.value = fallback.href;
+const initialConnectionError = document.body.dataset.connectionError;
+let connectionError = initialConnectionError;
+function setWorkspaceUrl(url: unknown) {
+  const port = typeof url === "string" ? Number(/^http:\/\/127\.0\.0\.1:(\d{1,5})\/$/.exec(url)?.[1]) : NaN;
+  if (typeof url === "string" && port >= 1 && port <= 65535) {
+    fallback.href = workspaceUrl.value = url;
+    element("management-entry").hidden = false;
+  } else {
+    fallback.removeAttribute("href");
+    workspaceUrl.value = "";
+    element("management-entry").hidden = element("management-feedback").hidden = true;
+  }
+}
+setWorkspaceUrl(document.body.dataset.workspace);
 workspaceUrl.addEventListener("focus", () => workspaceUrl.select());
 function managementFeedback(text: string, showAddress = false) {
   element("management-feedback").hidden = false;
@@ -122,8 +134,9 @@ function managementFeedback(text: string, showAddress = false) {
   element("management-address").hidden = !showAddress;
 }
 element("copy-web").addEventListener("click", async () => {
+  if (!await verifyManagementAddress()) return;
   try {
-    await navigator.clipboard.writeText(fallback.href);
+    await navigator.clipboard.writeText(workspaceUrl.value);
     managementFeedback("已复制本机地址。");
   } catch {
     managementFeedback("请复制本机地址，在浏览器打开。", true);
@@ -131,13 +144,14 @@ element("copy-web").addEventListener("click", async () => {
   }
 });
 fallback.addEventListener("click", async event => {
+  event.preventDefault();
+  if (!await verifyManagementAddress()) return;
   if (!app.getHostCapabilities()?.openLinks) {
-    managementFeedback("已尝试在浏览器打开，可手动访问本机地址。", true);
+    managementFeedback("请复制已核验的本机地址，在浏览器打开。", true);
     return;
   }
-  event.preventDefault();
   try {
-    if ((await app.openLink({ url: fallback.href })).isError) throw Error();
+    if ((await app.openLink({ url: workspaceUrl.value })).isError) throw Error();
     managementFeedback("已请求打开管理页，请查看 Codex 标签页或系统浏览器。");
   } catch {
     managementFeedback("Codex 未打开管理页。请复制本机地址，在浏览器打开。", true);
@@ -175,18 +189,30 @@ function showTab(tab: string) {
   activeTab = tab;
   for (const name of ["workflows", "capabilities"]) {
     element(name).hidden = name !== tab;
-    const button = element(name + "-tab");
+    const button = element<HTMLButtonElement>(name + "-tab");
+    button.disabled = false;
     if (name === tab) button.setAttribute("aria-current", "page");
     else button.removeAttribute("aria-current");
   }
 }
-function receive(result: { structuredContent?: unknown; _meta?: Record<string, unknown> }) {
+type WorkspaceResult = { isError?: boolean; structuredContent?: unknown; _meta?: Record<string, unknown> };
+function workspaceError(result: WorkspaceResult) {
+  const content = result.structuredContent as { error?: { code?: unknown; message?: unknown } } | undefined;
+  const error = content?.error;
+  return typeof error?.code === "string" && typeof error.message === "string"
+    ? error.code + " · " + error.message
+    : "未能读取工作流，请检查 FlowHub 后台与当前插件版本。";
+}
+function receive(result: WorkspaceResult) {
   const content = result.structuredContent as { opened?: boolean; excerpts?: unknown } | undefined;
   const list = result._meta?.["flowhub/workflows"] as WorkflowList | undefined;
   if (content?.opened === true && Array.isArray(list?.items)) {
+    if (result._meta?.["flowhub/workspace-url"] !== undefined)
+      setWorkspaceUrl(result._meta["flowhub/workspace-url"]);
     workspace = list;
     renderWorkflows();
     openedWorkspace = true;
+    connectionError = undefined;
     connected.hidden = true;
     retry.hidden = true;
     showTab(activeTab);
@@ -194,14 +220,33 @@ function receive(result: { structuredContent?: unknown; _meta?: Record<string, u
     showingHelp = true;
     connected.textContent = "帮助查询结果已返回对话。";
     retry.hidden = true;
+  } else if (!openedWorkspace && result.isError) {
+    connectionError = workspaceError(result);
+    connected.textContent = connectionError;
+    retry.hidden = false;
   }
 }
 async function reloadWorkflows() {
   const response = await app.callServerTool({ name: "project_help_search", arguments: {} });
   if (response.isError || !response._meta?.["flowhub/workflows"]) {
-    throw new Error("未能读取工作流，请检查 FlowHub 后台与当前插件版本。");
+    throw new Error(workspaceError(response));
   }
   receive(response);
+}
+function connectionFailed(error: unknown) {
+  setWorkspaceUrl(undefined);
+  connected.hidden = false;
+  connected.textContent = message(error);
+  retry.hidden = false;
+}
+async function verifyManagementAddress() {
+  try {
+    await reloadWorkflows();
+    return workspaceUrl.value !== "";
+  } catch (error) {
+    connectionFailed(error);
+    return false;
+  }
 }
 app.ontoolresult = receive;
 for (const name of ["workflows", "capabilities"]) {
@@ -218,7 +263,7 @@ refresh.addEventListener("click", async () => {
     await reloadWorkflows();
     if (selectedId) await selectWorkflow(selectedId);
   } catch (error) {
-    element("draft-message").textContent = message(error);
+    connectionFailed(error);
   } finally {
     refresh.disabled = false;
   }
@@ -435,15 +480,17 @@ kind.addEventListener("change", () => void searchCapabilities());
 more.addEventListener("click", () => { if (nextCursor && capFilter) void searchCapabilities(true); });
 
 async function connect() {
-  connected.textContent = "正在连接 FlowHub…";
+  connected.hidden = false;
+  connected.textContent = !initialized && initialConnectionError ? initialConnectionError : "正在连接 FlowHub…";
   retry.hidden = true;
   try {
     if (!initialized) {
       await app.connect();
       initialized = true;
-      setTimeout(() => {
+      if (connectionError && !openedWorkspace) retry.hidden = false;
+      else setTimeout(() => {
         if (!openedWorkspace && !showingHelp) {
-          connected.textContent = "等待 FlowHub 工作区数据。";
+          connected.textContent = connectionError ?? "等待 FlowHub 工作区数据。";
           retry.hidden = false;
         }
       }, 2500);
@@ -451,8 +498,7 @@ async function connect() {
       await reloadWorkflows();
     }
   } catch (error) {
-    connected.textContent = message(error);
-    retry.hidden = false;
+    connectionFailed(error);
   }
 }
 retry.addEventListener("click", () => void connect());

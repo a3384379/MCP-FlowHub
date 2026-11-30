@@ -450,7 +450,10 @@ export class Connectors {
         },
       );
       if(value.isError)throw new HubError("TOOL_FAILED","Downstream tool returned an error.",422,{dispatched:true,outcomeKnown:true});
-      const {value:out}=adaptMcpResult(value,node.config.resultAdapterRef??"structured",live.outputSchema);
+      const { value: out } = adaptMcpResult(
+        value, node.config.resultAdapterRef ?? "structured", live.outputSchema,
+        binding.verification?.serverEnforcedReadOnly === true ? undefined : "OUTPUT_INVALID",
+      );
       ensure(
         out.environment === undefined || out.environment === binding.environment,
         "ENVIRONMENT_MISMATCH",

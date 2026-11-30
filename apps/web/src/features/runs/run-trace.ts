@@ -36,6 +36,7 @@ export type TraceRun = {
   currentNode?: string;
   createdAt?: string;
   waitingReason?: string | null;
+  execution?: { status: "ready" | "degraded"; code?: string };
   hostIdentityLabel?: string;
   checkpoint?: { nodeId?: string; claimedAt?: number; expiresAt?: number };
   steps?: Record<string, string>;

@@ -105,6 +105,11 @@ export function RunTrace({
   return <section className="panel run-trace" aria-label="执行过程">
     <h2>执行过程</h2>
     <div className="run-trace-context">
+      {run.execution?.status === "degraded" && ["QUEUED", "RUNNING", "WAITING_AGENT", "CANCEL_REQUESTED"].includes(run.state) &&
+        <p className="run-trace-focus" role="status">
+          <strong>后台已暂停执行</strong> · {run.execution.code === "EXECUTION_STORAGE_UNAVAILABLE" ? "工作区无法写入" : "后台执行异常"}。
+          此处显示最近保存的状态。请检查后台状态后重启再继续。
+        </p>}
       {run.state === "SUCCEEDED" && <p>
         已完成 · {trace.elapsedMs !== undefined ? "用时 " + formatMs(trace.elapsedMs) : "耗时未记录"}
         {trace.steps.length > 0 && " · " + completed + " 个完成，" + skipped + " 个跳过"}

@@ -7,7 +7,8 @@ import { pathToFileURL } from "node:url";
 
 test("fullscreen Codex resource uses MCP under a network and frame blocking policy", async ({ page }) => {
   const { startDaemon } = await import(pathToFileURL(resolve("dist/apps/daemon/src/index.js")).href);
-  const { MODERN_PROTOCOL } = await import(pathToFileURL(resolve("dist/packages/contracts/src/index.js")).href);
+  const { MODERN_PROTOCOL, failure } = await import(pathToFileURL(resolve("dist/packages/contracts/src/index.js")).href);
+  const { renderSidebarResource } = await import(pathToFileURL(resolve("dist/packages/mcp-server/src/codex-sidebar.js")).href);
   const dataDir = await mkdtemp(join(tmpdir(), "flowhub-codex-sidebar-"));
   const daemon = await startDaemon({ dataDir, port: 0 });
   const client = new Client({ name: "flowhub-sidebar-browser", version: "1" }, {
@@ -29,7 +30,7 @@ test("fullscreen Codex resource uses MCP under a network and frame blocking poli
     expect(view.mimeType).toBe("text/html;profile=mcp-app");
     expect(view._meta?.["openai/ui"]).toEqual({ availableDisplayModes: ["fullscreen"] });
     expect(view._meta?.ui).toEqual({ prefersBorder: false });
-    const html = "text" in view ? view.text : "";
+    let html = "text" in view ? view.text : "";
     expect(html).not.toContain(bearer);
     expect(html).not.toMatch(/<iframe[\s>]/i);
     const fixture = await client.callTool({ name: "workflow_draft_create", arguments: {
@@ -50,6 +51,9 @@ test("fullscreen Codex resource uses MCP under a network and frame blocking poli
 
     // Emulate the host bridge. Every UI tool call reaches the real daemon via MCP.
     const host = "https://flowhub-test.web-sandbox.oaiusercontent.com";
+    let initialResult = launch;
+    let workspaceOffline = false;
+    let managementAddress: string | undefined;
     const calls: { name: string; arguments: Record<string, unknown> }[] = [];
     const pageErrors: string[] = [];
     const browserNetwork: string[] = [];
@@ -57,7 +61,12 @@ test("fullscreen Codex resource uses MCP under a network and frame blocking poli
     page.on("request", request => browserNetwork.push(request.url()));
     await page.exposeFunction("flowhubTool", async (params: (typeof calls)[number]) => {
       calls.push(params);
-      return client.callTool(params);
+      if (workspaceOffline && params.name === entry.name)
+        return failure("DAEMON_UNAVAILABLE", "Synthetic offline workspace.");
+      const response = await client.callTool(params);
+      return managementAddress && params.name === entry.name && !response.isError
+        ? { ...response, _meta: { ...response._meta, "flowhub/workspace-url": managementAddress } }
+        : response;
     });
     await page.route(host + "/app", route => route.fulfill({
       contentType: "text/html; charset=utf-8",
@@ -78,7 +87,7 @@ addEventListener("message", async event => {
     }
   });
   if (method === "ui/notifications/initialized") send({
-    method: "ui/notifications/tool-result", params: ${JSON.stringify(launch)}
+    method: "ui/notifications/tool-result", params: ${JSON.stringify(initialResult)}
   });
   if (method === "tools/call") send({ id, result: await window.flowhubTool(params) });
   if (method === "ui/open-link") {
@@ -139,6 +148,29 @@ addEventListener("message", async event => {
       viewport: body.clientWidth,
     }));
     expect(dimensions.content).toBeLessThanOrEqual(dimensions.viewport);
+
+    const issue = { code: "PORT_IN_USE", message: "The service port is occupied." };
+    html = renderSidebarResource(undefined, issue).contents[0].text;
+    initialResult = failure(issue.code, issue.message);
+    await page.reload();
+    await expect(sidebar.getByRole("status")).toContainText("PORT_IN_USE");
+    await expect(sidebar.getByRole("link", { name: /打开完整管理页/ })).toHaveCount(0);
+    await sidebar.getByRole("button", { name: "重试连接" }).click();
+    await expect(sidebar.getByRole("heading", { name: "工作流库" })).toBeVisible();
+    await expect(sidebar.getByRole("status").filter({ hasText: "PORT_IN_USE" })).toHaveCount(0);
+    await expect(sidebar.getByRole("link", { name: /打开完整管理页/ })).toHaveAttribute("href", origin + "/");
+    workspaceOffline = true;
+    await page.locator("#opened").evaluate(element => { element.textContent = ""; });
+    await sidebar.getByRole("link", { name: /打开完整管理页/ }).click();
+    await expect(sidebar.getByRole("status").filter({ hasText: "DAEMON_UNAVAILABLE" })).toBeVisible();
+    await expect(page.locator("#opened")).toBeEmpty();
+    workspaceOffline = false;
+    managementAddress = "http://127.0.0.1:" + (daemon.port === 12345 ? "12346" : "12345") + "/";
+    await sidebar.getByRole("button", { name: "重试连接" }).click();
+    await expect(sidebar.getByRole("link", { name: /打开完整管理页/ })).toHaveAttribute("href", managementAddress);
+    await sidebar.getByRole("link", { name: /打开完整管理页/ }).click();
+    await expect(page.locator("#opened")).toHaveText(managementAddress);
+    expect(pageErrors).toEqual([]);
   } finally {
     await client.close();
     await daemon.close();

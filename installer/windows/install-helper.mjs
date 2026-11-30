@@ -51,8 +51,8 @@ export function validateWindowsPaths(installDir, dataDir) {
     fail("INSTALL_PATH_UNSAFE", "Program and data directories must be separate and cannot contain one another.");
 }
 
-async function stat(path) {
-  try { return await lstat(path); }
+async function stat(path, options) {
+  try { return await lstat(path, options); }
   catch (error) { if (error.code === "ENOENT") return null; throw error; }
 }
 async function noLinks(path) {
@@ -131,10 +131,10 @@ export function assertProcessesStopped(records, installDir, selfPid = process.pi
 
 async function stoppedDaemonLock(dataDir) {
   const path = join(dataDir, "daemon.lock");
-  const info = await stat(path);
-  if (!info) return null;
+  const before = await stat(path, { bigint: true });
+  if (!before) return null;
   const unknownOwner = "The daemon lock owner could not be verified. Close FlowHub and Codex, then verify the recorded process before retrying.";
-  if (!info.isFile() || info.nlink !== 1 || info.size > 1024)
+  if (!before.isFile() || before.nlink > 2n || before.size > 1024n)
     fail("INSTALL_DAEMON_LOCKED", unknownOwner);
   let contents, owner;
   try {
@@ -146,6 +146,16 @@ async function stoppedDaemonLock(dataDir) {
   const pid = owner?.pid;
   if (!Number.isInteger(pid) || pid <= 0 || pid > 0x7fffffff ||
       typeof owner.createdAt !== "string" || !Number.isFinite(Date.parse(owner.createdAt)))
+    fail("INSTALL_DAEMON_LOCKED", unknownOwner);
+  // The daemon publishes a complete file via an exclusive hard link. Accept
+  // its other name only when it is the exact pending file for this record.
+  const alias = before.nlink === 2n && typeof owner.id === "string" && /^[a-f0-9]{32}$/.test(owner.id)
+    ? await stat(`${path}.pending-${owner.id}`, { bigint: true }) : undefined;
+  const info = await stat(path, { bigint: true });
+  if (!info?.isFile() || info.ino !== before.ino || info.dev !== before.dev ||
+      info.size !== before.size || info.mtimeNs !== before.mtimeNs ||
+      (info.nlink !== 1n && !(info.nlink === 2n && alias?.isFile() &&
+        alias.ino === info.ino && alias.dev === info.dev)))
     fail("INSTALL_DAEMON_LOCKED", unknownOwner);
   try {
     process.kill(pid, 0);

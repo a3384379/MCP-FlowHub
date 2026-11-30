@@ -1,4 +1,5 @@
-import { readFile, writeFile, unlink, readdir } from "node:fs/promises";
+import { readFile, writeFile, unlink, readdir, rename, rm } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
 import { join, resolve, extname } from "node:path";
 import { openStore } from "../../../packages/persistence/src/index.js";
 import { MIGRATIONS, validateMigrations } from "../../../packages/persistence/src/migrations.js";
@@ -28,7 +29,13 @@ import {
   loadOrCreateToken,
 } from "./local-config.js";
 import { createLocalHttp, WEB_POLICY } from "./http.js";
-export async function startDaemon(options: { dataDir: string; port: number; providerFactory?:ProviderFactory;hostDiscoveryRuntime?:import("../../../packages/host-discovery/src/index.js").DiscoveryRuntime }) {
+export async function startDaemon(options: {
+  dataDir: string;
+  port: number;
+  providerFactory?: ProviderFactory;
+  hostDiscoveryRuntime?: import("../../../packages/host-discovery/src/index.js").DiscoveryRuntime;
+  onExecutionFailure?: (code: string) => void;
+}) {
   const dataDir = await prepareDataDir(options.dataDir),
     unlock = await acquireLock(dataDir);
   let store: ReturnType<typeof openStore> | undefined,
@@ -36,6 +43,7 @@ export async function startDaemon(options: { dataDir: string; port: number; prov
     engine: Engine | undefined,
     application: Application | undefined;
   let endpointWritten = false;
+  const bootId = randomUUID();
   let stopping = false;
   let resourcesClosed: Promise<void> | undefined;
   const closeResources = () => resourcesClosed ??= (async () => {
@@ -61,6 +69,11 @@ export async function startDaemon(options: { dataDir: string; port: number; prov
     }
   };
   try {
+    const buildInfo = await readFile(join(projectRoot, "build-info.json")).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return undefined;
+      throw error;
+    });
+    const buildId = buildInfo && createHash("sha256").update(buildInfo).digest("hex");
     const token = await loadOrCreateToken(dataDir);
     store = openStore(join(dataDir, "flowhub.sqlite"));
     const applied=validateMigrations(store.db,true);
@@ -72,7 +85,7 @@ export async function startDaemon(options: { dataDir: string; port: number; prov
       repo = new Repository(store.db),
       vault = new Vault(repo);
     vault.openLocal();
-    engine = new Engine(repo, vault, new Connectors(repo, vault));
+    engine = new Engine(repo, vault, new Connectors(repo, vault), false, options.onExecutionFailure);
     await engine.seed();
     if (repo.activeRuns().some(r => r.state === "WAITING_APPROVAL" ||
       r.snapshot?.workflow?.nodes?.some((n: { type: string }) => n.type === "approval"))) {
@@ -90,7 +103,7 @@ export async function startDaemon(options: { dataDir: string; port: number; prov
           try {
             if(stopping)throw new HubError("SERVICE_STOPPING","FlowHub is stopping.",503);
             if (codexSidebar && name === SIDEBAR_TOOL && Object.keys(args).length === 0)
-              return sidebarOpened(service.authoring.sidebarWorkflows(subject));
+              return sidebarOpened(service.authoring.sidebarWorkflows(subject), localOrigin() + "/");
             return result({
               ...await service.handle(name, args, subject),
               instanceId,
@@ -114,6 +127,7 @@ export async function startDaemon(options: { dataDir: string; port: number; prov
           .all("clients")
           .find((c) => !c.revoked && c.tokenHash === hash(header.slice(7)))?.id;
       },
+      bootId,
     );
     app.addHook("onRequest",async (_request,reply)=>{
       if(stopping)return reply.code(503).send({error:{code:"SERVICE_STOPPING",message:"FlowHub is stopping."}});
@@ -126,7 +140,10 @@ export async function startDaemon(options: { dataDir: string; port: number; prov
       status: "ok",
       version: VERSION,
       phase: RELEASE_PHASE,
+      bootId,
+      ...(buildId && { buildId }),
       syntheticOnly: false,
+      execution: service.engine.executionHealth,
     }));
     const webRoot = resolve(projectRoot, "web-dist"),
       files = new Map<string, { body: Buffer; type: string }>();
@@ -184,11 +201,14 @@ export async function startDaemon(options: { dataDir: string; port: number; prov
     await app.listen({ host: "127.0.0.1", port: options.port });
     const port = (app.server.address() as { port: number }).port;
     service.registry.setSelfIdentity({endpoints:[`http://127.0.0.1:${port}/mcp`],instanceId});
-    await writeFile(
-      join(dataDir, "endpoint.json"),
-      JSON.stringify({ port, pid: process.pid, instanceId }),
-      { mode: 0o600 },
-    );
+    const endpointPath = join(dataDir, "endpoint.json");
+    const pendingEndpoint = join(dataDir, `.endpoint-${bootId}.tmp`);
+    try {
+      await writeFile(pendingEndpoint, JSON.stringify({ port, pid: process.pid, instanceId, bootId }), { flag: "wx", mode: 0o600 });
+      await rename(pendingEndpoint, endpointPath);
+    } finally {
+      await rm(pendingEndpoint, { force: true }).catch(() => {});
+    }
     endpointWritten = true;
     let closePromise: Promise<void>|undefined;
     return {

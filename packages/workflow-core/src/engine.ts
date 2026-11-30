@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import Database from "better-sqlite3";
 import {
   projectRoot,
   type ToolName,
@@ -41,6 +42,14 @@ import { businessStateLabel } from "../../contracts/src/business-verification.js
 import { workflowRequirements } from "../../contracts/src/workflow-requirements.js";
 import { freezePluginTask, pluginOutput, validatePluginInputs } from "./host-plugin.js";
 import { unselectedBranchNodes } from "./branch-paths.js";
+
+type ExecutionFault = {
+  status: "degraded";
+  code: "EXECUTION_STORAGE_UNAVAILABLE" | "EXECUTION_INTERNAL_ERROR";
+  sqliteCode?: string;
+  since: string;
+};
+
 export class Engine {
   private busy = new Set<string>();
   private pending = new Set<string>();
@@ -48,12 +57,55 @@ export class Engine {
   private inFlight = new Map<string, Promise<void>>();
   private databaseOwners = new Map<string, string>();
   private databaseWaiters = new Map<string, string[]>();
+  private executionFault?: ExecutionFault;
   constructor(
     public repo: Repository,
     public vault: Vault,
     public connectors: Connectors,
     private readonly simulationOnly = false,
+    private readonly onExecutionFailure?: (code: string) => void,
   ) {}
+  get executionHealth(): { status: "ready" } | ExecutionFault {
+    return this.executionFault ? { ...this.executionFault } : { status: "ready" };
+  }
+  private pauseExecution(error: unknown) {
+    if (this.executionFault) return;
+    const sqlite = error instanceof Database.SqliteError;
+    this.executionFault = {
+      status: "degraded",
+      code: sqlite ? "EXECUTION_STORAGE_UNAVAILABLE" : "EXECUTION_INTERNAL_ERROR",
+      ...(sqlite && /^SQLITE_[A-Z0-9_]{1,48}$/.test(error.code) ? { sqliteCode: error.code } : {}),
+      since: now(),
+    };
+    this.pending.clear();
+    this.databaseOwners.clear();
+    this.databaseWaiters.clear();
+    try { void Promise.resolve(this.onExecutionFailure?.(this.executionFault.code)).catch(() => {}); }
+    catch { /* An operational log failure must not interrupt fault containment. */ }
+  }
+  private assertExecutionReady() {
+    ensure(!this.stopped, "ENGINE_STOPPED", "Daemon stopped workflow execution.", 503);
+    if (this.executionFault) throw new HubError(
+      this.executionFault.code,
+      "Workflow execution is paused. Restore service health and restart FlowHub.",
+      503,
+    );
+  }
+  private writeExecution<T>(write: () => T): T {
+    this.assertExecutionReady();
+    try {
+      return write();
+    } catch (error) {
+      if (error instanceof Database.SqliteError) {
+        this.pauseExecution(error);
+        this.assertExecutionReady();
+      }
+      throw error;
+    }
+  }
+  private executionCommand(owner: string, operation: string, args: Arguments, command: () => Json) {
+    return this.writeExecution(() => this.repo.command(owner, operation, String(args.idempotencyKey), args, command));
+  }
   async seed() {
     if (this.repo.get("settings", "seeded")) return;
     const existingConnection = this.repo.get("connections", "synthetic");
@@ -193,6 +245,7 @@ export class Engine {
     });
   }
   recover() {
+    if (this.stopped || this.executionFault) return;
     for (const run of this.repo.activeRuns()) {
       if (run.state === "WAITING_APPROVAL" || run.snapshot?.workflow?.nodes?.some((node: Node) => node.type === "approval")) {
         // Never resume an old snapshot under changed execution semantics.
@@ -547,10 +600,9 @@ export class Engine {
     }
   }
   start(args: Arguments, owner = "execution", retryOfRunId?: string) {
-    const response = this.repo.command(
+    const response = this.executionCommand(
       owner,
       "start",
-      String(args.idempotencyKey),
       args,
       () => {
         ensure(
@@ -648,8 +700,8 @@ export class Engine {
   }
   private expireCheckpoint(run: Json) {
     const checkpoint = run.checkpoint;
-    if (!checkpoint || checkpoint.expiresAt > Date.now() || terminal.has(run.state)) return false;
-    this.repo.tx(() => {
+    if (this.executionFault || !checkpoint || checkpoint.expiresAt > Date.now() || terminal.has(run.state)) return false;
+    this.writeExecution(() => this.repo.tx(() => {
       if (checkpoint.hostClaim) {
         this.failHostCall(run, checkpoint, "OUTCOME_UNKNOWN");
       } else {
@@ -658,7 +710,7 @@ export class Engine {
         delete run.checkpoint;
         this.save(run, "CHECKPOINT_EXPIRED", checkpoint.nodeId, { errorCode: run.errorCode, phase: "wait_for_host" });
       }
-    });
+    }));
     return true;
   }
   private runStatus(runId: string, owner: string, view: "full" | "checkpoint") {
@@ -667,7 +719,7 @@ export class Engine {
     const legacyOutputs = Object.values(r.operationalOutputs ?? {});
     const outputsAvailable = legacyOutputs.every(envelope => this.vault.canDecrypt(envelope));
     let checkpoint;
-    if (r.checkpoint) {
+    if (r.checkpoint && !this.executionFault) {
       const { delivery, tokenHash, argumentsDelivery, hostClaim, inputs, resolvedArguments: legacyArguments, ...info } = r.checkpoint;
       const hostTool = info.kind === "host_tool";
       const tokenAvailable = this.vault.canDecrypt(delivery);
@@ -712,6 +764,7 @@ export class Engine {
       syntheticExecution: r.snapshot?.simulationOnly === true ||
         r.snapshot?.bindings?.some((binding: Json) => binding.simulationOnly === true) === true,
       waitingReason: r.errorCode ?? null,
+      ...(this.executionFault ? { execution: this.executionHealth } : {}),
       vaultLocked: this.vault.locked,
       createdAt: r.createdAt,
     };
@@ -719,7 +772,13 @@ export class Engine {
   }
   checkRunAccess(runId: string, owner = "execution") {
     const run = this.owned(runId, owner);
-    this.expireCheckpoint(run);
+    try {
+      this.expireCheckpoint(run);
+    } catch (error) {
+      if (!(error instanceof HubError) || error.code !== this.executionFault?.code) throw error;
+      // The expiry transaction may have mutated its in-memory copy before rolling back.
+      return this.owned(runId, owner);
+    }
     return run;
   }
   status(runId: string, owner = "execution", after = 0, limit = 50, includeTrace = false) {
@@ -845,13 +904,13 @@ export class Engine {
     return claimId;
   }
   advance(args: Arguments, owner = "execution", claimId?:string) {
+    this.assertExecutionReady();
     const run = this.owned(String(args.runId), owner);
     ensure(this.allowed(run.workflowId, owner), "WORKFLOW_NOT_AVAILABLE", "Run unavailable.", 404);
     const expired = run.checkpoint?.id === args.checkpointId && this.expireCheckpoint(run);
-    const response = this.repo.command(
+    const response = this.executionCommand(
       owner,
       "advance",
-      String(args.idempotencyKey),
       args,
       () => {
         ensure(!expired, "CHECKPOINT_EXPIRED", "Checkpoint expired or invalid.", 409);
@@ -1017,10 +1076,9 @@ export class Engine {
     return response;
   }
   cancel(args: Arguments, owner = "execution") {
-    const response = this.repo.command(
+    const response = this.executionCommand(
       owner,
       "cancel",
-      String(args.idempotencyKey),
       args,
       () => {
         const r = this.owned(String(args.runId), owner);
@@ -1057,22 +1115,25 @@ export class Engine {
     return response;
   }
   resume(runId: string) {
-    const r = this.repo.get("runs", runId);
-    ensure(
-      r && r.state === "BLOCKED",
-      "STATE_INVALID",
-      "Only blocked runs can resume.",
-    );
-    this.bindingsReady(r.snapshot);
-    ensure(!this.vault.locked, "CREDENTIAL_LOCKED", "Unlock vault.", 423);
-    r.state = "RUNNING";
-    delete r.errorCode;
-    r.revision++;
-    this.repo.put("runs", r.id, r);
-    this.schedule(r.id);
-    return { runId: r.id };
+    this.writeExecution(() => {
+      const r = this.repo.get("runs", runId);
+      ensure(
+        r && r.state === "BLOCKED",
+        "STATE_INVALID",
+        "Only blocked runs can resume.",
+      );
+      this.bindingsReady(r.snapshot);
+      ensure(!this.vault.locked, "CREDENTIAL_LOCKED", "Unlock vault.", 423);
+      r.state = "RUNNING";
+      delete r.errorCode;
+      r.revision++;
+      this.repo.put("runs", r.id, r);
+    });
+    this.schedule(runId);
+    return { runId };
   }
   review(runId: string, request: Json) {
+    this.assertExecutionReady();
     const r = this.repo.get("runs", runId);
     ensure(
       r &&
@@ -1087,7 +1148,7 @@ export class Engine {
       "INPUT_INVALID",
       "Review reason required.",
     );
-    this.repo.audit("admin", "review", r.id);
+    this.writeExecution(() => this.repo.audit("admin", "review", r.id));
     return this.start(
       {
         workflowId: r.workflowId,
@@ -1485,8 +1546,10 @@ export class Engine {
   private save(r: Json, type: string, nodeId?: string, payload: Json = {}) {
     r.revision++;
     r.updatedAt = now();
-    this.repo.put("runs", r.id, r);
-    this.repo.event(r.id, type, { ...payload, ...(nodeId ? { nodeId } : {}) });
+    this.repo.tx(() => {
+      this.repo.put("runs", r.id, r);
+      this.repo.event(r.id, type, { ...payload, ...(nodeId ? { nodeId } : {}) });
+    });
   }
   private retryLimit(r: Json, code: string, details: Json) {
     if (r.state !== "RUNNING" || !["TOOL_FAILED", "TOOL_TIMEOUT"].includes(code)) return 0;
@@ -1520,47 +1583,62 @@ export class Engine {
     return false;
   }
   private releaseDatabase(runId: string) {
-    for (const [connectionId, owner] of this.databaseOwners) {
-      if (owner !== runId) continue;
-      this.databaseOwners.delete(connectionId);
-      const waiters = this.databaseWaiters.get(connectionId) ?? [];
-      let next: string | undefined;
-      while ((next = waiters.shift())) {
-        const run = this.repo.get("runs", next);
-        if (run?.state !== "QUEUED") continue;
-        this.databaseOwners.set(connectionId, next);
-        this.schedule(next);
-        break;
+    if (this.stopped || this.executionFault) return;
+    try {
+      for (const [connectionId, owner] of this.databaseOwners) {
+        if (owner !== runId) continue;
+        this.databaseOwners.delete(connectionId);
+        const waiters = this.databaseWaiters.get(connectionId) ?? [];
+        let next: string | undefined;
+        while ((next = waiters.shift())) {
+          const run = this.repo.get("runs", next);
+          if (run?.state !== "QUEUED") continue;
+          this.databaseOwners.set(connectionId, next);
+          this.schedule(next);
+          break;
+        }
+        if (!waiters.length) this.databaseWaiters.delete(connectionId);
       }
-      if (!waiters.length) this.databaseWaiters.delete(connectionId);
+    } catch (error) {
+      // The run may already be committed, including a cancellation receipt.
+      this.pauseExecution(error);
     }
   }
   schedule(runId: string) {
-    if (this.stopped) return;
+    if (this.stopped || this.executionFault) return;
     this.pending.add(runId);
     queueMicrotask(() => this.drain());
   }
   private drain() {
     if (this.stopped) return;
     for (const runId of this.pending) {
-      if (this.busy.size >= 3) break;
+      if (this.executionFault || this.busy.size >= 3) break;
       if (this.busy.has(runId)) continue;
       this.pending.delete(runId);
       this.busy.add(runId);
-      const task = this.execute(runId).finally(() => {
-        this.busy.delete(runId);
-        this.inFlight.delete(runId);
-        this.drain();
-      });
-      this.inFlight.set(runId, task);
+      this.inFlight.set(runId, this.runScheduled(runId));
+    }
+  }
+  private async runScheduled(runId: string) {
+    try {
+      await this.execute(runId);
+      this.releaseDatabase(runId);
+    } catch (error) {
+      // Storage and unexpected worker failures leave the last committed run intact.
+      // A new daemon will reconcile dispatch markers before scheduling any work.
+      this.pauseExecution(error);
+    } finally {
+      this.busy.delete(runId);
+      this.inFlight.delete(runId);
+      this.drain();
     }
   }
   private async execute(runId: string) {
-    let r = this.repo.get("runs", runId);
     let activeStarted: number | undefined;
     let phase = "before_node";
     try {
-      while (!this.stopped && r && ["QUEUED", "RUNNING"].includes(r.state)) {
+      let r = this.repo.get("runs", runId);
+      while (!this.stopped && !this.executionFault && r && ["QUEUED", "RUNNING"].includes(r.state)) {
         phase = "before_node";
         const w: Workflow = r.snapshot.workflow,
           n = w.nodes.find((n) => n.id === r.current)!;
@@ -1633,8 +1711,10 @@ export class Engine {
           };
           r.steps[n.id] = "WAITING_AGENT";
           r.state = "WAITING_AGENT";
-          this.repo.put("runs", r.id, r);
-          this.repo.event(r.id, "WAITING_AGENT", { nodeId: n.id });
+          this.repo.tx(() => {
+            this.repo.put("runs", r.id, r);
+            this.repo.event(r.id, "WAITING_AGENT", { nodeId: n.id });
+          });
           return;
         }
         if (n.type === "condition") {
@@ -1672,8 +1752,16 @@ export class Engine {
             createdAt: now(),
           };
           r.steps[n.id] = "RUNNING";
-          if(w.schemaVersion==="flowhub.workflow/v2")this.repo.event(r.id,"TOOL_LIMIT_ENFORCEMENT",{nodeId:n.id,status:n.config.rowLimitArgument?"native_argument":"unsupported",argumentPointer:n.config.rowLimitArgument??null,effectiveLimit:n.config.rowLimitArgument?get(args,n.config.rowLimitArgument):null,postResultRowBudget:Math.min(w.budgets.maxRows,binding.maxRows)});
-          this.save(r, "TOOL_PREPARING", n.id, { attempt: attempt.attempt });
+          this.repo.tx(() => {
+            if (w.schemaVersion === "flowhub.workflow/v2") this.repo.event(r.id, "TOOL_LIMIT_ENFORCEMENT", {
+              nodeId: n.id,
+              status: n.config.rowLimitArgument ? "native_argument" : "unsupported",
+              argumentPointer: n.config.rowLimitArgument ?? null,
+              effectiveLimit: n.config.rowLimitArgument ? get(args, n.config.rowLimitArgument) : null,
+              postResultRowBudget: Math.min(w.budgets.maxRows, binding.maxRows),
+            });
+            this.save(r, "TOOL_PREPARING", n.id, { attempt: attempt.attempt });
+          });
           const started = Date.now();
           activeStarted = started;
           const timeout = Math.min(
@@ -1683,13 +1771,8 @@ export class Engine {
           let value: Json;
           try {
             value = await this.connectors.call(binding, n, args, timeout, () =>
-              this.repo.tx(() => {
+              this.writeExecution(() => this.repo.tx(() => {
                 const current = this.repo.get("runs", r.id);
-                ensure(
-                  !this.stopped,
-                  "ENGINE_STOPPED",
-                  "Daemon stopped before tool dispatch.",
-                );
                 ensure(
                   current?.state === "RUNNING" &&
                     current.current === n.id &&
@@ -1722,13 +1805,13 @@ export class Engine {
                 this.save(current, "TOOL_DISPATCH", n.id, { attempt: attempt.attempt });
                 r = current;
                 phase = "tool_call";
-              }),
+              })),
             );
           } catch (error) {
-            const latest = this.repo.get("runs", r.id);
-            r = latest;
-            throw error;
+            if (error instanceof Database.SqliteError || error instanceof HubError) throw error;
+            throw new HubError("OUTCOME_UNKNOWN", "Downstream result could not be established.");
           }
+          if (this.executionFault) return;
           phase = "record_result";
           const latest = this.repo.get("runs", r.id);
           r = latest;
@@ -1777,6 +1860,8 @@ export class Engine {
                   definition,
               },
               value,
+              this.simulationOnly || binding.verification?.serverEnforcedReadOnly === true
+                ? undefined : "OUTPUT_INVALID",
             );
           }
           this.repo.tx(() => {
@@ -1841,95 +1926,103 @@ export class Engine {
         this.save(r, "NODE_SUCCEEDED", n.id);
       }
     } catch (error) {
-      if (!r) return;
-      const e =
-        error instanceof HubError
-          ? error
-          : new HubError(
-              "OUTCOME_UNKNOWN",
-              "Downstream result could not be established.",
-            );
-      r = this.repo.get("runs", runId);
+      if (this.executionFault) return;
+      if (!(error instanceof HubError)) {
+        this.pauseExecution(error);
+        return;
+      }
+      const r = this.repo.get("runs", runId);
       if (!r || terminal.has(r.state)) return;
       if (activeStarted !== undefined) r.activeMs += Date.now() - activeStarted;
       if (this.stopped && !r.dispatch) {
         this.repo.put("runs", r.id, r);
         return;
       }
-      r.errorCode = e.code;
-      if (e.details?.dispatched === false && r.dispatch) {
-        const attempt = this.repo.get("attempts", r.dispatch);
-        if (attempt)
-          this.repo.put("attempts", attempt.id, {
-            ...attempt,
-            state: "NOT_DISPATCHED",
-            finishedAt: now(),
-          });
-        delete r.dispatch;
-      }
-      if (r.dispatch && (["TOOL_FAILED", "INPUT_INVALID", "ENVIRONMENT_MISMATCH"].includes(e.code) ||
-        (e.code === "TOOL_TIMEOUT" && e.details?.outcomeKnown === true))) {
-        const attempt = this.repo.get("attempts", r.dispatch);
-        if (attempt) this.repo.put("attempts", attempt.id, {
-          ...attempt, state: "FAILED", errorCode: e.code, finishedAt: now(),
-        });
-        delete r.dispatch;
-      }
-      const retryCount = r.retryCounts?.[r.current] ?? 0;
-      if (!r.dispatch && retryCount < this.retryLimit(r, e.code, e.details)) {
-        const backoffMs = 100 * 2 ** retryCount;
-        r.retryCounts = { ...(r.retryCounts ?? {}), [r.current]: retryCount + 1 };
-        r.steps[r.current] = "PENDING";
-        delete r.errorCode;
-        this.save(r, "TOOL_FAILED", r.current, { errorCode: e.code, phase, attempt: retryCount + 1 });
-        this.repo.event(r.id, "TOOL_RETRY_SCHEDULED", {
-          nodeId: r.current, errorCode: e.code, attempt: retryCount + 2, backoffMs,
-        });
-        const started = Date.now();
-        await new Promise<void>((resolve) => setTimeout(resolve, backoffMs));
-        const latest = this.repo.get("runs", r.id);
-        if (latest?.state === "RUNNING" && latest.current === r.current) {
-          latest.activeMs += Date.now() - started;
-          this.repo.put("runs", latest.id, latest);
-          this.schedule(latest.id);
-        }
+      let backoffMs: number | undefined;
+      try {
+        backoffMs = this.repo.tx(() => this.recordFailure(r, error, phase));
+      } catch (persistenceError) {
+        this.pauseExecution(persistenceError);
         return;
       }
-      r.state =
-        r.state === "CANCEL_REQUESTED" && !r.dispatch
-          ? "CANCELLED"
-          : r.dispatch && e.code === "CREDENTIAL_LOCKED"
-          ? "OUTCOME_UNKNOWN"
-          : [
-                "CLIENT_REVOKED",
-                "CREDENTIAL_LOCKED",
-                "AUTH_REQUIRED",
-                "BINDING_REVOKED",
-                "PROTOCOL_REVERIFY_REQUIRED",
-                "TOOL_SCHEMA_DRIFT",
-              ].includes(e.code)
-            ? "BLOCKED"
-            : r.dispatch &&
-                ![
-                  "TOOL_FAILED",
-                  "INPUT_INVALID",
-                  "ENVIRONMENT_MISMATCH",
-                ].includes(e.code)
-              ? "OUTCOME_UNKNOWN"
-              : "FAILED";
-      if (r.state === "OUTCOME_UNKNOWN" && r.dispatch) {
-        const a = this.repo.get("attempts", r.dispatch);
-        this.repo.put("attempts", a.id, {
-          ...a,
-          state: "OUTCOME_UNKNOWN",
+      if (backoffMs === undefined) return;
+      const started = Date.now();
+      await new Promise<void>((resolve) => setTimeout(resolve, backoffMs));
+      if (this.executionFault) return;
+      const latest = this.repo.get("runs", runId);
+      if (latest?.state === "RUNNING" && latest.current === r.current) {
+        latest.activeMs += Date.now() - started;
+        this.repo.put("runs", latest.id, latest);
+        this.schedule(latest.id);
+      }
+    }
+  }
+  private recordFailure(r: Json, e: HubError, phase: string): number | undefined {
+    r.errorCode = e.code;
+    if (e.details?.dispatched === false && r.dispatch) {
+      const attempt = this.repo.get("attempts", r.dispatch);
+      if (attempt)
+        this.repo.put("attempts", attempt.id, {
+          ...attempt,
+          state: "NOT_DISPATCHED",
           finishedAt: now(),
         });
-      }
-      r.steps[r.current] = r.state === "BLOCKED" ? "PENDING" : r.state;
-      this.save(r, "RUN_" + r.state, r.current, { errorCode: e.code, phase });
-    } finally {
-      this.releaseDatabase(runId);
+      delete r.dispatch;
     }
+    if (r.dispatch && (["TOOL_FAILED", "INPUT_INVALID", "ENVIRONMENT_MISMATCH"].includes(e.code) ||
+      (e.code === "TOOL_TIMEOUT" && e.details?.outcomeKnown === true))) {
+      const attempt = this.repo.get("attempts", r.dispatch);
+      if (attempt) this.repo.put("attempts", attempt.id, {
+        ...attempt, state: "FAILED", errorCode: e.code, finishedAt: now(),
+      });
+      delete r.dispatch;
+    }
+    const retryCount = r.retryCounts?.[r.current] ?? 0;
+    if (!r.dispatch && retryCount < this.retryLimit(r, e.code, e.details)) {
+      const backoffMs = 100 * 2 ** retryCount;
+      r.retryCounts = { ...(r.retryCounts ?? {}), [r.current]: retryCount + 1 };
+      r.steps[r.current] = "PENDING";
+      delete r.errorCode;
+      this.save(r, "TOOL_FAILED", r.current, { errorCode: e.code, phase, attempt: retryCount + 1 });
+      this.repo.event(r.id, "TOOL_RETRY_SCHEDULED", {
+        nodeId: r.current, errorCode: e.code, attempt: retryCount + 2, backoffMs,
+      });
+      return backoffMs;
+    }
+    r.state =
+      r.state === "CANCEL_REQUESTED" && !r.dispatch
+        ? "CANCELLED"
+        : r.dispatch && e.code === "CREDENTIAL_LOCKED"
+        ? "OUTCOME_UNKNOWN"
+        : [
+              "CLIENT_REVOKED",
+              "CREDENTIAL_LOCKED",
+              "AUTH_REQUIRED",
+              "BINDING_REVOKED",
+              "PROTOCOL_REVERIFY_REQUIRED",
+              "TOOL_SCHEMA_DRIFT",
+            ].includes(e.code)
+          ? "BLOCKED"
+          : r.dispatch &&
+              ![
+                "TOOL_FAILED",
+                "INPUT_INVALID",
+                "ENVIRONMENT_MISMATCH",
+              ].includes(e.code)
+            ? "OUTCOME_UNKNOWN"
+            : "FAILED";
+    if (r.state === "OUTCOME_UNKNOWN" && r.dispatch) {
+      const a = this.repo.get("attempts", r.dispatch);
+      this.repo.put("attempts", a.id, {
+        ...a,
+        state: "OUTCOME_UNKNOWN",
+        errorCode: e.code,
+        finishedAt: now(),
+      });
+    }
+    r.steps[r.current] = r.state === "BLOCKED" ? "PENDING" : r.state;
+    this.save(r, "RUN_" + r.state, r.current, { errorCode: e.code, phase });
+    return undefined;
   }
   async close() {
     this.stopped = true;

@@ -273,6 +273,24 @@ export async function smokePlugin(bundle, codex) {
   const clients = [],
     stages = [];
   let daemon;
+  const connect = async (count) => {
+    const client = new Client(
+      { name: "plugin-package-smoke", version: "1" },
+      { versionNegotiation: { mode: { pin: "2026-07-28" } } },
+    );
+    clients.push(client);
+    const wire = new StdioClientTransport({
+      command: runtime,
+      args: [entry, "codex-mcp"],
+      cwd: root,
+      env,
+      stderr: "pipe",
+    });
+    wire.stderr?.resume();
+    await client.connect(wire, { timeout: 10000 });
+    assert.equal((await client.listTools()).tools.length, count);
+    return client;
+  };
   const stage = async (name, action) => {
     const value = await action();
     stages.push({ name, status: "PASS", ...value });
@@ -296,10 +314,18 @@ export async function smokePlugin(bundle, codex) {
         await assert.rejects(run(["codex-mcp"]), error =>
           /DAEMON_UNAVAILABLE/.test(error.stderr),
         );
+        await assert.rejects(run(["ensure"]), error =>
+          /DAEMON_UNAVAILABLE/.test(error.stderr),
+        );
         await assert.rejects(readdir(dataDir), { code: "ENOENT" });
         await run(["configure", "--personal"]);
       },
     );
+    let personalBridge;
+    await stage("personal MCP initializes while the daemon is offline", async () => {
+      personalBridge = await connect(21);
+      await assert.rejects(readdir(dataDir), { code: "ENOENT" });
+    });
     daemon = spawn(runtime, [entry, "start", "--port", "0"], {
       env,
       cwd: root,
@@ -322,24 +348,7 @@ export async function smokePlugin(bundle, codex) {
       await sleep(50);
     }
     assert.ok(endpoint, "Plugin daemon ready");
-    const connect = async (count) => {
-      const client = new Client(
-        { name: "plugin-package-smoke", version: "1" },
-        { versionNegotiation: { mode: { pin: "2026-07-28" } } },
-      );
-      clients.push(client);
-      const wire = new StdioClientTransport({
-        command: runtime,
-        args: [entry, "codex-mcp"],
-        cwd: root,
-        env,
-        stderr: "pipe",
-      });
-      wire.stderr?.resume();
-      await client.connect(wire, { timeout: 10000 });
-      assert.equal((await client.listTools()).tools.length, count);
-      return client;
-    };
+    assert.equal((await run(["ensure"])).stdout.trim(), `http://127.0.0.1:${endpoint.port}/`);
     await stage(
       "personal plugin bridge and doctor expose 21 tools",
       async () => {
@@ -347,7 +356,7 @@ export async function smokePlugin(bundle, codex) {
           JSON.parse((await run(["doctor"])).stdout).tools.length,
           21,
         );
-        const client = await connect(21);
+        const client = personalBridge;
         const created = await client.callTool({
           name: "workflow_draft_create",
           arguments: {

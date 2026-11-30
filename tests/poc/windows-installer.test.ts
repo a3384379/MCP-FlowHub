@@ -6,7 +6,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import fs from "node:fs/promises";
-import { mkdir, mkdtemp, realpath, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { link, mkdir, mkdtemp, realpath, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -306,6 +306,26 @@ test("installation with a proven stale lock preserves the lock and user data", a
   await uninstallApplication(options);
   assert.equal(await readFile(path, "utf8"), stale);
   assert.equal(await readFile(join(options.dataDir, "audit.json"), "utf8"), "SYNTHETIC_RETAIN_SENTINEL");
+});
+
+test("installer identifies the daemon's interrupted publication and preserves both lock names", async (t) => {
+  const options = await fixture(t);
+  const child = spawn(process.execPath, ["-e", ""], { stdio: "ignore", windowsHide: true });
+  assert.deepEqual(await once(child, "exit"), [0, null]);
+  const id = "a".repeat(32);
+  const lock = JSON.stringify({ pid: child.pid, createdAt: new Date().toISOString(), id });
+  const path = join(options.dataDir, "daemon.lock");
+  const unrelated = join(options.dataDir, "unrelated lock link");
+  const pending = `${path}.pending-${id}`;
+  await writeFile(path, lock);
+  await link(path, unrelated);
+  await assert.rejects(installApplication(options), /INSTALL_DAEMON_LOCKED/);
+  await rename(unrelated, pending);
+
+  await installApplication(options);
+  await uninstallApplication(options);
+  for (const name of [path, pending]) assert.equal(await readFile(name, "utf8"), lock);
+  assert.equal((await fs.stat(path)).nlink, 2);
 });
 
 test("Unicode bridge paths, external Node CLI references and options before serve all block replacement", async (t) => {

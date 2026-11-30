@@ -470,7 +470,8 @@ test("standard result refs accept non-synthetic local MCP evidence and retain st
     { source: "log", target: "end", port: "next" },
   ];
   engine.saveDraft(simple, undefined, {});
-  engine.publish(simple.workflowId);
+  const readOnly = engine.publish(simple.workflowId);
+  assert.equal(readOnly.snapshot.bindings[0].verification.serverEnforcedReadOnly, true);
   for (const invalid of ["synthetic", "shape"]) {
     synthetic = invalid === "synthetic";
     malformed = invalid === "shape";
@@ -484,7 +485,32 @@ test("standard result refs accept non-synthetic local MCP evidence and retain st
     const failed = await wait(engine, run.runId, "FAILED");
     assert.equal(failed.waitingReason, "INPUT_INVALID");
     assert.equal(failed.artifacts.length, 0);
+    const [attempt] = engine.repo.attemptsForRun(run.runId);
+    assert.equal(attempt.state, "FAILED");
   }
+  // Exercise the same malformed response with a non-synthetic binding that lacks read-only evidence.
+  const legacyBinding = engine.repo.get("bindings", bindings.log!);
+  legacyBinding.id = "fixture-legacy-read-only-unverified";
+  delete legacyBinding.verification.serverEnforcedReadOnly;
+  engine.repo.insert("bindings", legacyBinding.id, legacyBinding);
+  const unknownWorkflow = { ...simple, workflowId: "runtime-unverified-outcome", bindings: { log: legacyBinding.id } };
+  engine.saveDraft(unknownWorkflow, undefined, {});
+  const unknownVersion = engine.publish(unknownWorkflow.workflowId);
+  assert.equal(unknownVersion.snapshot.bindings[0].simulationOnly, false);
+  assert.equal(unknownVersion.snapshot.bindings[0].verification.serverEnforcedReadOnly, undefined);
+  const callsBefore = logCalls;
+  const accepted = engine.start({
+    workflowId: unknownWorkflow.workflowId, version: unknownWorkflow.version,
+    mode: "auto", inputs: runInputs, idempotencyKey: "unknown-output",
+  });
+  const unknown = await wait(engine, accepted.runId, "OUTCOME_UNKNOWN");
+  assert.equal(unknown.waitingReason, "OUTPUT_INVALID");
+  assert.equal(unknown.artifacts.length, 0);
+  const attempts = engine.repo.attemptsForRun(accepted.runId);
+  assert.equal(attempts.length, 1);
+  assert.equal(attempts[0].state, "OUTCOME_UNKNOWN");
+  assert.equal(attempts[0].errorCode, "OUTPUT_INVALID");
+  assert.equal(logCalls, callsBefore + 1);
   // Publishing a declared synthetic contract under a real binding fails before dispatch.
   const current = engine.repo.get("connections", connection.id);
   const incompatible = structuredClone(current);
