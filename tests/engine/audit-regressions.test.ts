@@ -278,6 +278,8 @@ test("standard result refs accept non-synthetic local MCP evidence and retain st
     malformed = false,
     logCalls = 0,
     queryCalls = 0;
+  let authDenial: { method: string; status: number } | undefined;
+  let deniedRequests = 0;
   const logValue = () => ({
     synthetic,
     environment: "staging",
@@ -364,6 +366,12 @@ test("standard result refs accept non-synthetic local MCP evidence and retain st
     );
     return s;
   }, connectionToken);
+  server.addHook("preHandler", async (request, reply) => {
+    if (authDenial && (request.body as Json)?.method === authDenial.method) {
+      deniedRequests++;
+      return reply.code(authDenial.status).send({ error: "Synthetic upstream authorization denial" });
+    }
+  });
   await server.listen({ host: "127.0.0.1", port: 0 });
   t.after(() => server.close());
   const secret = await api("/secrets", {
@@ -511,6 +519,30 @@ test("standard result refs accept non-synthetic local MCP evidence and retain st
   assert.equal(attempts[0].state, "OUTCOME_UNKNOWN");
   assert.equal(attempts[0].errorCode, "OUTPUT_INVALID");
   assert.equal(logCalls, callsBefore + 1);
+
+  const startAuthorizationProbe = (idempotencyKey: string) => engine.start({
+    workflowId: unknownWorkflow.workflowId, version: unknownWorkflow.version,
+    mode: "auto", inputs: runInputs, idempotencyKey,
+  });
+  authDenial = { method: "tools/list", status: 401 };
+  const deniedBeforeDispatch = startAuthorizationProbe("authorization-before-dispatch");
+  const blocked = await wait(engine, deniedBeforeDispatch.runId, "BLOCKED");
+  assert.equal(blocked.waitingReason, "AUTH_REQUIRED");
+  assert.deepEqual(engine.repo.attemptsForRun(blocked.runId), []);
+  assert.equal(deniedRequests, 1);
+  for (const status of [401, 403]) {
+    deniedRequests = 0;
+    authDenial = { method: "tools/call", status };
+    const deniedAfterDispatch = startAuthorizationProbe("authorization-after-dispatch-" + status);
+    const uncertain = await wait(engine, deniedAfterDispatch.runId, "OUTCOME_UNKNOWN");
+    assert.equal(uncertain.waitingReason, "OUTCOME_UNKNOWN");
+    const [deniedAttempt] = engine.repo.attemptsForRun(uncertain.runId);
+    assert.equal(deniedAttempt.state, "OUTCOME_UNKNOWN");
+    assert.equal(deniedAttempt.errorCode, "OUTCOME_UNKNOWN");
+    assert.throws(() => engine.resume(uncertain.runId), { code: "STATE_INVALID" });
+    assert.equal(deniedRequests, 1);
+  }
+  authDenial = undefined;
   // Publishing a declared synthetic contract under a real binding fails before dispatch.
   const current = engine.repo.get("connections", connection.id);
   const incompatible = structuredClone(current);

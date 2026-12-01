@@ -2,7 +2,8 @@ import {test} from "node:test";
 import assert from "node:assert/strict";
 import Database from "better-sqlite3";
 import {createServer} from "node:http";
-import {mkdtemp,readFile,rm} from "node:fs/promises";
+import {unlinkSync} from "node:fs";
+import {mkdir,mkdtemp,readFile,rm} from "node:fs/promises";
 import {join} from "node:path";
 import {tmpdir} from "node:os";
 import {Repository} from "../../packages/persistence/src/repository.js";
@@ -15,6 +16,7 @@ import {Application} from "../../packages/application/src/index.js";
 import {ScriptedModelProvider} from "../../packages/llm-providers/src/index.js";
 import {startDaemon} from "../../apps/daemon/src/index.js";
 import {HubError,hash} from "../../packages/contracts/src/domain.js";
+import {Engine} from "../../packages/workflow-core/src/engine.js";
 
 test("frozen v1 layout stays compatible and changed FTS module or required shadow/index is rejected",()=>{
   const db=new Database(":memory:");
@@ -107,10 +109,22 @@ test("daemon shutdown rejects new requests, interrupts generation durably, and w
   const task=daemon.application.assistant.submit(session.id,{text:"解释项目",mode:"help",context:{},requestedActions:[],modelProfileId:profile.id,idempotencyKey:"close-task"});await started;
   let entered!:()=>void,release!:()=>void;const during=new Promise<void>(resolve=>entered=resolve),barrier=new Promise<void>(resolve=>release=resolve);
   const close=daemon.application.close.bind(daemon.application);daemon.application.close=async()=>{assert.equal(daemon.engine.repo.db.open,true);entered();await barrier;await close();assert.equal(daemon.engine.repo.db.open,true);};
+  const queued = daemon.engine.start({
+    workflowId: "incident-staging", version: "1.0.0", mode: "guided",
+    inputs: { question: "Synthetic shutdown gate", orderNo: "DEMO-1001",
+      from: "2026-10-29T00:00:00Z", to: "2026-10-29T00:30:00Z" },
+    idempotencyKey: "close-before-dispatch",
+  });
   const closing=daemon.close();await during;const duplicate=daemon.close();assert.equal(closing,duplicate);
   try {const response=await fetch(`http://127.0.0.1:${daemon.port}/api/v1/health`);assert.equal(response.status,503);}finally{release();await closing;}
   assert.equal(daemon.engine.repo.db.open,false);
-  const db=new Database(join(directory,"flowhub.sqlite"),{readonly:true});try{const saved=JSON.parse((db.prepare("SELECT body FROM assistant_tasks WHERE id=?").get(task.taskId) as {body:string}).body);assert.equal(saved.status,"INTERRUPTED");}finally{db.close();}
+  const db=new Database(join(directory,"flowhub.sqlite"),{readonly:true});try {
+    const saved=JSON.parse((db.prepare("SELECT body FROM assistant_tasks WHERE id=?").get(task.taskId) as {body:string}).body);
+    assert.equal(saved.status,"INTERRUPTED");
+    const run=JSON.parse(db.prepare("SELECT body FROM runs WHERE id=?").pluck().get(queued.runId) as string);
+    assert.equal(run.state,"QUEUED");
+    assert.equal(db.prepare("SELECT COUNT(*) FROM run_events WHERE run_id=?").pluck().get(queued.runId),1);
+  } finally{db.close();}
 });
 
 test("startup listener failure closes Application workers before SQLite and releases the data-directory lock",async t=>{
@@ -121,6 +135,77 @@ test("startup listener failure closes Application workers before SQLite and rele
   try {await assert.rejects(startDaemon({dataDir:directory,port:(listener.address() as {port:number}).port}),/PORT_IN_USE/);assert.equal(closed,1);}
   finally{Application.prototype.close=original;await new Promise<void>((resolve,reject)=>listener.close(error=>error?reject(error):resolve()));}
   const daemon=await startDaemon({dataDir:directory,port:0});await daemon.close();
+});
+
+test("a failed startup leaves queued workflow rows and events untouched until the daemon is ready", async t => {
+  const dataDir = await mkdtemp(join(tmpdir(), "flowhub-startup-recovery-"));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const first = await startDaemon({ dataDir, port: 0 });
+  const scheduled: string[] = [];
+  // Persist an accepted workflow without giving the first process a dispatch turn.
+  first.engine.schedule = runId => { scheduled.push(runId); };
+  const { runId } = first.engine.start({
+    workflowId: "incident-staging",
+    version: "1.0.0",
+    mode: "guided",
+    inputs: { question: "Synthetic pending workflow", orderNo: "DEMO-1001",
+      from: "2026-10-29T00:00:00Z", to: "2026-10-29T00:30:00Z" },
+    idempotencyKey: "await-startup-readiness",
+  });
+  assert.deepEqual(scheduled, [runId]);
+  await first.close();
+  const readPersisted = () => {
+    const db = new Database(join(dataDir, "flowhub.sqlite"), { readonly: true });
+    try {
+      return {
+        run: hash(db.prepare("SELECT body FROM runs WHERE id=?").pluck().get(runId)),
+        events: db.prepare("SELECT body FROM run_events WHERE run_id=? ORDER BY seq").pluck().all(runId),
+        attempts: db.prepare("SELECT body FROM attempts").pluck().all(),
+      };
+    } finally {
+      db.close();
+    }
+  };
+  const queued = readPersisted();
+  const occupied = createServer();
+  await new Promise<void>(resolve => occupied.listen(0, "127.0.0.1", resolve));
+  try {
+    const port = (occupied.address() as { port: number }).port;
+    await assert.rejects(startDaemon({ dataDir, port }), /PORT_IN_USE/);
+    assert.deepEqual(readPersisted(), queued);
+  } finally {
+    await new Promise<void>((resolve, reject) => occupied.close(error => error ? reject(error) : resolve()));
+  }
+  const endpointPath = join(dataDir, "endpoint.json");
+  await mkdir(endpointPath);
+  try {
+    await assert.rejects(startDaemon({ dataDir, port: 0 }), /endpoint\.json/);
+    assert.deepEqual(readPersisted(), queued);
+  } finally {
+    await rm(endpointPath, { recursive: true });
+  }
+  const recover = Engine.prototype.recover;
+  Engine.prototype.recover = function () {
+    recover.call(this);
+    this.repo.event(runId, "SYNTHETIC_RECOVERY_WRITE");
+    unlinkSync(endpointPath);
+    throw new Error("Synthetic failure after scheduling recovery.");
+  };
+  try {
+    await assert.rejects(startDaemon({ dataDir, port: 0 }), /Synthetic failure after scheduling recovery/);
+    assert.deepEqual(readPersisted(), queued);
+    await assert.rejects(readFile(endpointPath), { code: "ENOENT" });
+  } finally {
+    Engine.prototype.recover = recover;
+  }
+  const ready = await startDaemon({ dataDir, port: 0 });
+  try {
+    for (let attempt = 0; attempt < 60 && ready.engine.status(runId).state !== "WAITING_AGENT"; attempt++)
+      await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(ready.engine.status(runId).state, "WAITING_AGENT");
+  } finally {
+    await ready.close();
+  }
 });
 
 test("shutdown hook failure still erases the Vault key and releases SQLite and its lock",async t=>{

@@ -71,6 +71,7 @@ test("ENV-02/07: WAL persists across restart in Chinese/space paths; duplicate d
   }
   await assert.rejects(access(join(dataDir, "endpoint.json")));
   await assert.rejects(access(join(dataDir, "daemon.lock")));
+  assert.deepEqual(JSON.parse(await readFile(join(dataDir, "last-listen.json"), "utf8")), { port: second.port });
 });
 
 test("stale daemon lock admits only one contender and leaves unverifiable locks intact", async (t) => {

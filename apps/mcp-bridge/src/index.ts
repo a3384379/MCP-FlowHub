@@ -1,5 +1,7 @@
 import {
   Client,
+  SdkError,
+  SdkErrorCode,
   SdkHttpError,
   StreamableHTTPClientTransport,
   UnauthorizedError,
@@ -21,11 +23,11 @@ import {
   TOOL_NAMES,
   type ToolName,
 } from "../../../packages/contracts/src/index.js";
-import { bootAuthorizationToken, readEndpoint } from "../../daemon/src/local-config.js";
+import { bootAuthorizationToken, readEndpoint, readLiveDaemonIdentity } from "../../daemon/src/local-config.js";
 
 type DaemonIdentity = { generation: string; origin: string };
 export type SidebarLifecycle = {
-  prepareDaemon: () => Promise<DaemonIdentity>;
+  prepareDaemon: (signal: AbortSignal) => Promise<DaemonIdentity>;
 };
 
 const unavailable = "DAEMON_UNAVAILABLE: run flowhub serve first, using the same --data-dir.";
@@ -71,6 +73,14 @@ function diagnostic(error: unknown, dispatched = false) {
       (error instanceof SdkHttpError && [401, 403].includes(error.status))) {
     return { code: "AUTH_REQUIRED", message: "The daemon rejected the local MCP identity." };
   }
+  if (error instanceof SdkError && error.code === SdkErrorCode.RequestTimeout) {
+    return {
+      code: "DAEMON_REQUEST_TIMEOUT",
+      message: dispatched
+        ? "The daemon operation timed out. Verify the operation's status before retrying."
+        : "The daemon did not complete the connection request in time.",
+    };
+  }
   const code = error instanceof Error ? error.message.split(":", 1)[0] : undefined;
   if (code && Object.hasOwn(diagnostics, code)) {
     return { code, message: diagnostics[code as keyof typeof diagnostics] };
@@ -89,10 +99,31 @@ function hasSidebar(tools: Tool[]) {
   return ui?.resourceUri === SIDEBAR_RESOURCE_URI;
 }
 
+function waitFor<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    if (signal.aborted) abort();
+    void operation.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
+}
+
+type Upstream = {
+  client: Client;
+  tools: Tool[];
+  origin: string;
+  generation: string | undefined;
+  inFlight: number;
+  retired: boolean;
+  closing?: Promise<void>;
+};
+
 async function connect(
-  dataDir: string, tokenFile: string | undefined, requestSidebar: boolean, expected?: DaemonIdentity,
-) {
+  dataDir: string, tokenFile: string | undefined, requestSidebar: boolean, signal: AbortSignal,
+  expected?: DaemonIdentity,
+): Promise<Upstream> {
   const { url, token } = await readEndpoint(dataDir, tokenFile, expected);
+  signal.throwIfAborted();
   const target = new URL(url);
   const credential = expected ? bootAuthorizationToken(token, expected.generation) : token;
   let endpointWasChanged = false;
@@ -119,9 +150,9 @@ async function connect(
           redirect: "error",
         },
       }),
-      { timeout: 5000 },
+      { timeout: 5000, signal },
     );
-    const { tools } = await client.listTools(undefined, { timeout: 5000 });
+    const { tools } = await client.listTools(undefined, { timeout: 5000, signal });
     if (expected && (!TOOL_NAMES.every(name => tools.some(tool => tool.name === name)) || !hasSidebar(tools)))
       throw new Error(incompatible);
     return { client, tools, origin: target.origin, generation: expected?.generation, inFlight: 0, retired: false };
@@ -134,58 +165,78 @@ async function connect(
   }
 }
 
-type Upstream = Awaited<ReturnType<typeof connect>>;
-
 /** The optional Codex launcher supplies the lifecycle. This bridge only connects and forwards. */
 export async function startBridge(
   dataDir: string, tokenFile?: string, codexSidebar = false, lifecycle?: SidebarLifecycle,
 ) {
   const requestSidebar = codexSidebar && !tokenFile;
   const personal = requestSidebar ? lifecycle : undefined;
-  const eager = personal ? undefined : await connect(dataDir, tokenFile, requestSidebar);
+  const shutdown = new AbortController();
+  const eager = personal ? undefined : await connect(dataDir, tokenFile, requestSidebar, shutdown.signal);
+  const connections = new Set<Upstream>(eager ? [eager] : []);
   let upstream = eager;
   let refreshing: Promise<Upstream> | undefined;
   let closing: Promise<void> | undefined;
 
-  function retire(connection: Upstream) {
-    connection.retired = true;
-    if (!connection.inFlight) void connection.client.close().catch(() => {});
+  function closeConnection(connection: Upstream) {
+    return connection.closing ??= connection.client.close().catch(() => {}).finally(() => {
+      connections.delete(connection);
+    });
   }
 
-  async function ready() {
-    if (closing) throw new Error(unavailable);
+  function retire(connection: Upstream) {
+    connection.retired = true;
+    if (!connection.inFlight) void closeConnection(connection);
+  }
+
+  async function ready(signal: AbortSignal) {
+    signal.throwIfAborted();
     if (!personal) return eager!;
+    while (!refreshing && upstream) {
+      const current = upstream;
+      const identity = await readLiveDaemonIdentity(dataDir);
+      signal.throwIfAborted();
+      if (current !== upstream) continue;
+      if (identity?.generation === current.generation && identity?.origin === current.origin)
+        return current;
+      upstream = undefined;
+      retire(current);
+    }
     return refreshing ??= (async () => {
-      const expected = await personal.prepareDaemon();
-      if (closing) throw new Error(unavailable);
-      if (upstream?.generation === expected.generation && upstream.origin === expected.origin)
-        return upstream;
-      const next = await connect(dataDir, undefined, true, expected);
-      if (closing) {
-        retire(next);
-        throw new Error(unavailable);
+      const expected = await personal.prepareDaemon(shutdown.signal);
+      shutdown.signal.throwIfAborted();
+      const next = await connect(dataDir, undefined, true, shutdown.signal, expected);
+      if (shutdown.signal.aborted) {
+        await closeConnection(next);
+        shutdown.signal.throwIfAborted();
       }
-      if (upstream) retire(upstream);
+      connections.add(next);
       upstream = next;
       return next;
     })().finally(() => { refreshing = undefined; });
   }
 
-  async function forward<T>(call: (target: Upstream) => Promise<T>) {
-    const target = await ready();
-    if (closing) throw new Error(unavailable);
+  async function forward<T>(
+    requestSignal: AbortSignal, call: (target: Upstream, signal: AbortSignal) => Promise<T>,
+  ) {
+    const signal = AbortSignal.any([requestSignal, shutdown.signal]);
+    let target: Upstream;
+    do {
+      target = await waitFor(ready(signal), signal);
+      signal.throwIfAborted();
+    } while (target.retired);
     target.inFlight++;
     try {
-      return await call(target);
+      return await call(target, signal);
     } catch (error) {
-      if (personal && target === upstream) {
+      if (personal && !signal.aborted && target === upstream) {
         upstream = undefined;
         retire(target);
       }
       throw error;
     } finally {
       if (--target.inFlight === 0 && target.retired)
-        void target.client.close().catch(() => {});
+        void closeConnection(target);
     }
   }
 
@@ -195,14 +246,14 @@ export async function startBridge(
   const sidebarAvailable = requestSidebar && (personal || (eager && hasSidebar(eager.tools)));
   const handle = serveStdio(
     () =>
-      createHubServer(async (name, args) => {
+      createHubServer(async (name, args, requestSignal) => {
         let dispatched = false;
         try {
-          return await forward(async ({ client, origin }) => {
+          return await forward(requestSignal, async ({ client, origin }, signal) => {
             dispatched = true;
             const result = (await client.callTool(
               { name, arguments: args },
-              { timeout: 10000 },
+              { timeout: 10000, signal },
             )) as CallToolResult;
             const content = result.structuredContent as { opened?: boolean } | undefined;
             if (personal && name === SIDEBAR_TOOL && content?.opened === true) {
@@ -211,23 +262,31 @@ export async function startBridge(
             return result;
           });
         } catch (error) {
+          requestSignal.throwIfAborted();
           const issue = diagnostic(error, dispatched);
-          return failure(issue.code, issue.message);
+          const response = failure(issue.code, issue.message);
+          return personal ? { ...response, _meta: { "flowhub/connection-error": true } } : response;
         }
       }, advertised, sidebarAvailable ? {
-        readSidebar: async () => {
-          const read = forward(({ client }) =>
-            client.readResource({ uri: SIDEBAR_RESOURCE_URI }, { timeout: 5000 })).catch(error => {
-            if (!personal) throw error;
-            return renderSidebarResource(undefined, diagnostic(error));
-          });
-          if (!personal) return read;
-          return Promise.race([
-            read,
-            delay(500, undefined, { ref: false }).then(() => renderSidebarResource(undefined, {
-              code: "DAEMON_STARTING", message: "FlowHub is connecting. You can retry in this workspace.",
-            })),
-          ]);
+        readSidebar: async requestSignal => {
+          const read = (signal: AbortSignal) => forward(signal, ({ client }, upstreamSignal) =>
+            client.readResource({ uri: SIDEBAR_RESOURCE_URI }, { timeout: 5000, signal: upstreamSignal }));
+          if (!personal) return read(requestSignal);
+          const budget = new AbortController();
+          const signal = AbortSignal.any([requestSignal, budget.signal]);
+          try {
+            return await Promise.race([
+              read(signal).catch(error => {
+                requestSignal.throwIfAborted();
+                return renderSidebarResource(undefined, diagnostic(error));
+              }),
+              delay(500, undefined, { ref: false, signal }).then(() => renderSidebarResource(undefined, {
+                code: "DAEMON_STARTING", message: "FlowHub is connecting. You can retry in this workspace.",
+              })),
+            ]);
+          } finally {
+            budget.abort();
+          }
         },
       } : {}),
     {
@@ -238,10 +297,9 @@ export async function startBridge(
   );
   const stdinEnd = () => { void close(); };
   const close = () => closing ??= (async () => {
+    shutdown.abort(new Error(unavailable));
     process.stdin.removeListener("end", stdinEnd);
-    await handle.close();
-    await refreshing?.catch(() => {});
-    await upstream?.client.close().catch(() => {});
+    await Promise.all([handle.close(), ...Array.from(connections, closeConnection)]);
   })();
   process.stdin.once("end", stdinEnd);
   return { close };

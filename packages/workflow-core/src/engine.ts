@@ -49,6 +49,7 @@ type ExecutionFault = {
   sqliteCode?: string;
   since: string;
 };
+const MAX_ACTIVE_RUNS = 100;
 
 export class Engine {
   private busy = new Set<string>();
@@ -57,6 +58,7 @@ export class Engine {
   private inFlight = new Map<string, Promise<void>>();
   private databaseOwners = new Map<string, string>();
   private databaseWaiters = new Map<string, string[]>();
+  private checkpointTimers = new Map<string, { checkpointId: string; timer: NodeJS.Timeout }>();
   private executionFault?: ExecutionFault;
   constructor(
     public repo: Repository,
@@ -80,6 +82,7 @@ export class Engine {
     this.pending.clear();
     this.databaseOwners.clear();
     this.databaseWaiters.clear();
+    this.clearCheckpointTimers();
     try { void Promise.resolve(this.onExecutionFailure?.(this.executionFault.code)).catch(() => {}); }
     catch { /* An operational log failure must not interrupt fault containment. */ }
   }
@@ -283,6 +286,8 @@ export class Engine {
         });
       } else if (run.state === "RUNNING" || run.state === "QUEUED")
         this.schedule(run.id);
+      else if (run.state === "WAITING_AGENT" && run.checkpoint)
+        this.watchCheckpoint(run);
     }
   }
   saveDraft(w: Workflow, expected: number | undefined, layout: Json) {
@@ -599,8 +604,13 @@ export class Engine {
         );
     }
   }
-  start(args: Arguments, owner = "execution", retryOfRunId?: string) {
-    const response = this.executionCommand(
+  start(args: Arguments, owner = "execution") {
+    const response = this.acceptRun(args, owner);
+    this.schedule(response.runId);
+    return response;
+  }
+  private acceptRun(args: Arguments, owner: string, retryOfRunId?: string) {
+    return this.executionCommand(
       owner,
       "start",
       args,
@@ -641,11 +651,10 @@ export class Engine {
           "Unlock vault to deliver encrypted checkpoints.",
           423,
         );
-        ensure(
-          this.repo.activeRunCount() < 100,
-          "BUDGET_EXCEEDED",
-          "Too many active runs.",
-        );
+        if (this.repo.activeRunCount() >= MAX_ACTIVE_RUNS) {
+          for (const active of this.repo.activeRuns()) this.expireCheckpoint(active);
+          ensure(this.repo.activeRunCount() < MAX_ACTIVE_RUNS, "BUDGET_EXCEEDED", "Too many active runs.");
+        }
         const run = {
           id: id("run"),
           owner,
@@ -674,6 +683,7 @@ export class Engine {
           workflowId: w.workflowId,
           environment: w.environment,
         });
+        if (retryOfRunId) this.repo.audit("admin", "review", retryOfRunId);
         return {
           runId: run.id,
           workflowId: w.workflowId,
@@ -685,8 +695,6 @@ export class Engine {
         };
       },
     );
-    this.schedule(response.runId);
-    return response;
   }
   private owned(runId: string, owner: string) {
     const r = this.repo.get("runs", runId);
@@ -700,7 +708,7 @@ export class Engine {
   }
   private expireCheckpoint(run: Json) {
     const checkpoint = run.checkpoint;
-    if (this.executionFault || !checkpoint || checkpoint.expiresAt > Date.now() || terminal.has(run.state)) return false;
+    if (this.stopped || this.executionFault || !checkpoint || checkpoint.expiresAt > Date.now() || terminal.has(run.state)) return false;
     this.writeExecution(() => this.repo.tx(() => {
       if (checkpoint.hostClaim) {
         this.failHostCall(run, checkpoint, "OUTCOME_UNKNOWN");
@@ -712,6 +720,32 @@ export class Engine {
       }
     }));
     return true;
+  }
+  private clearCheckpointTimer(runId: string, checkpointId?: string) {
+    const entry = this.checkpointTimers.get(runId);
+    if (!entry || (checkpointId !== undefined && entry.checkpointId !== checkpointId)) return;
+    clearTimeout(entry.timer);
+    this.checkpointTimers.delete(runId);
+  }
+  private clearCheckpointTimers() {
+    for (const { timer } of this.checkpointTimers.values()) clearTimeout(timer);
+    this.checkpointTimers.clear();
+  }
+  private watchCheckpoint(run: Json) {
+    const runId = run.id as string, checkpointId = run.checkpoint.id as string;
+    this.clearCheckpointTimer(runId);
+    const timer = setTimeout(() => {
+      this.checkpointTimers.delete(runId);
+      if (this.stopped || this.executionFault) return;
+      try {
+        const latest = this.repo.get("runs", runId);
+        if (latest?.state === "WAITING_AGENT" && latest.checkpoint?.id === checkpointId && !this.expireCheckpoint(latest))
+          this.watchCheckpoint(latest);
+      } catch (error) {
+        this.pauseExecution(error);
+      }
+    }, Math.min(86400000, Math.max(1, run.checkpoint.expiresAt - Date.now()))).unref();
+    this.checkpointTimers.set(runId, { checkpointId, timer });
   }
   private runStatus(runId: string, owner: string, view: "full" | "checkpoint") {
     const r = this.checkRunAccess(runId, owner);
@@ -1072,6 +1106,7 @@ export class Engine {
       );
       return { runId: response.runId, state: response.state, acceptedRevision: response.acceptedRevision, claimId: activeClaimId };
     }
+    this.clearCheckpointTimer(response.runId, String(args.checkpointId));
     if (!response.state) this.schedule(response.runId);
     return response;
   }
@@ -1096,6 +1131,7 @@ export class Engine {
           r.state = r.dispatch ? "CANCEL_REQUESTED" : "CANCELLED";
           delete r.checkpoint;
           r.revision++;
+          r.updatedAt = now();
           this.repo.put("runs", r.id, r);
           this.repo.event(r.id, "CANCEL_REQUESTED", {
             state: r.state,
@@ -1110,6 +1146,7 @@ export class Engine {
         };
       },
     );
+    if (terminal.has(response.state)) this.clearCheckpointTimer(response.runId);
     if (response.state === "CANCELLED")
       this.releaseDatabase(String(args.runId));
     return response;
@@ -1133,8 +1170,7 @@ export class Engine {
     return { runId };
   }
   review(runId: string, request: Json) {
-    this.assertExecutionReady();
-    const r = this.repo.get("runs", runId);
+    const r = this.writeExecution(() => this.repo.get("runs", runId));
     ensure(
       r &&
         ["OUTCOME_UNKNOWN", "FAILED", "REJECTED", "CANCELLED"].includes(
@@ -1148,18 +1184,23 @@ export class Engine {
       "INPUT_INVALID",
       "Review reason required.",
     );
-    this.writeExecution(() => this.repo.audit("admin", "review", r.id));
-    return this.start(
-      {
+    const args = { runId, reason: request.reason, idempotencyKey: request.idempotencyKey };
+    const response = this.executionCommand(r.owner, "review", args, () => {
+      // Older daemons journaled review children as starts. Adopt a matching
+      // child receipt without creating another run or audit record.
+      const accepted = this.acceptRun({
         workflowId: r.workflowId,
         version: r.version,
         mode: r.snapshot.workflow.mode,
         inputs: r.inputs,
         idempotencyKey: request.idempotencyKey,
-      },
-      r.owner,
-      r.id,
-    );
+      }, r.owner, r.id);
+      ensure(this.repo.get("runs", accepted.runId)?.retryOfRunId === r.id,
+        "IDEMPOTENCY_CONFLICT", "Key already used to start another run.", 409);
+      return accepted;
+    });
+    this.schedule(response.runId);
+    return response;
   }
   artifactContent(runId: string, artifactId: string, owner: string) {
     this.owned(runId, owner);
@@ -1711,10 +1752,12 @@ export class Engine {
           };
           r.steps[n.id] = "WAITING_AGENT";
           r.state = "WAITING_AGENT";
+          r.updatedAt = now();
           this.repo.tx(() => {
             this.repo.put("runs", r.id, r);
             this.repo.event(r.id, "WAITING_AGENT", { nodeId: n.id });
           });
+          this.watchCheckpoint(r);
           return;
         }
         if (n.type === "condition") {
@@ -1817,12 +1860,8 @@ export class Engine {
           r = latest;
           r.activeMs += Date.now() - started;
           activeStarted = undefined;
-          // Persist result even when cancellation arrived during an in-flight read.
-          ensure(
-            !this.stopped,
-            "OUTCOME_UNKNOWN",
-            "Shutdown interrupted dispatch.",
-          );
+          // Persist valid results during cancellation or shutdown. The loop
+          // stops before starting another node after shutdown.
           ensure(
             !this.vault.locked ||
               (binding.simulationOnly && this.repo.all("secrets").length === 0),
@@ -2027,6 +2066,7 @@ export class Engine {
   async close() {
     this.stopped = true;
     this.pending.clear();
+    this.clearCheckpointTimers();
     await Promise.allSettled(this.inFlight.values());
   }
   handle(name: ToolName, args: Arguments, owner = "execution"): Json {

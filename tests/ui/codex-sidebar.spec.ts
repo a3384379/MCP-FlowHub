@@ -54,6 +54,7 @@ test("fullscreen Codex resource uses MCP under a network and frame blocking poli
     let initialResult = launch;
     let workspaceOffline = false;
     let managementAddress: string | undefined;
+    let loseToolResponse: string | undefined;
     const calls: { name: string; arguments: Record<string, unknown> }[] = [];
     const pageErrors: string[] = [];
     const browserNetwork: string[] = [];
@@ -64,6 +65,13 @@ test("fullscreen Codex resource uses MCP under a network and frame blocking poli
       if (workspaceOffline && params.name === entry.name)
         return failure("DAEMON_UNAVAILABLE", "Synthetic offline workspace.");
       const response = await client.callTool(params);
+      if (params.name === loseToolResponse) {
+        loseToolResponse = undefined;
+        return {
+          ...failure("DAEMON_UNAVAILABLE", "Verify the operation's status before retrying."),
+          _meta: { "flowhub/connection-error": true },
+        };
+      }
       return managementAddress && params.name === entry.name && !response.isError
         ? { ...response, _meta: { ...response._meta, "flowhub/workspace-url": managementAddress } }
         : response;
@@ -170,6 +178,24 @@ addEventListener("message", async event => {
     await expect(sidebar.getByRole("link", { name: /打开完整管理页/ })).toHaveAttribute("href", managementAddress);
     await sidebar.getByRole("link", { name: /打开完整管理页/ }).click();
     await expect(page.locator("#opened")).toHaveText(managementAddress);
+
+    await sidebar.getByRole("button", { name: /侧栏隔离工作流/ }).click();
+    await expect(sidebar.getByRole("heading", { name: "侧栏隔离工作流 <草稿>" })).toBeVisible();
+    const generated = () => calls.filter(call => call.name === "workflow_test_generate");
+    loseToolResponse = "workflow_test_generate";
+    await sidebar.getByRole("button", { name: "生成用例" }).click();
+    await expect(sidebar.getByRole("button", { name: "重试连接" })).toBeVisible();
+    await expect(sidebar.getByRole("link", { name: /打开完整管理页/ })).toHaveCount(0);
+    const generationRequests = generated().length;
+    const interrupted = generated().at(-1)!.arguments;
+    await sidebar.getByRole("button", { name: "重试连接" }).click();
+    await expect(sidebar.getByRole("link", { name: /打开完整管理页/ })).toHaveAttribute("href", managementAddress);
+    await expect(sidebar.getByRole("heading", { name: "侧栏隔离工作流 <草稿>" })).toBeVisible();
+    expect(generated()).toHaveLength(generationRequests);
+    await sidebar.getByRole("button", { name: "生成用例" }).click();
+    await expect(sidebar.getByText(/已生成 \d+ 个用例/)).toBeVisible();
+    expect(generated()).toHaveLength(generationRequests + 1);
+    expect(generated().at(-1)?.arguments).toEqual(interrupted);
     expect(pageErrors).toEqual([]);
   } finally {
     await client.close();

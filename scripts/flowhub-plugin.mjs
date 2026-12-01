@@ -17,47 +17,57 @@ async function daemonRecord(dataDir, name) {
   const file = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
   try {
     const info = await file.stat();
-    if (info.isFile() && info.size <= 1024) return JSON.parse(await file.readFile("utf8"));
+    if (!info.isFile() || info.size > 1024) return;
+    const buffer = Buffer.alloc(1025);
+    const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
+    if (bytesRead < buffer.length) return JSON.parse(buffer.toString("utf8", 0, bytesRead));
   } finally {
     await file.close();
   }
 }
 
-async function readyDaemon(dataDir, timeout = 400) {
+async function readyDaemon(dataDir, timeout = 400, signal) {
   try {
+    signal?.throwIfAborted();
     const { pid, port, bootId } = await daemonRecord(dataDir, "endpoint.json") ?? {};
     const lock = await daemonRecord(dataDir, "daemon.lock");
     if (pid !== lock?.pid || !Number.isInteger(pid) || pid <= 0 || pid > 0x7fffffff ||
         !Number.isInteger(port) || port < 1 || port > 65535) return;
     process.kill(pid, 0);
     const origin = `http://127.0.0.1:${port}`;
+    const requestTimeout = AbortSignal.timeout(timeout);
     const response = await fetch(origin + "/api/v1/health", {
-      redirect: "error", signal: AbortSignal.timeout(timeout),
+      redirect: "error", signal: signal ? AbortSignal.any([requestTimeout, signal]) : requestTimeout,
     });
     if (!response.ok) return;
     const health = await response.json();
     if (health.status === "ok" && ["ALPHA", "RC"].includes(health.phase) && bootId === health.bootId)
       return { version: health.version, buildId: health.buildId, generation: bootId, origin, degraded: health.execution?.status === "degraded" };
   } catch {
+    signal?.throwIfAborted();
     // The endpoint may be stale or not yet published by a concurrent startup.
   }
 }
 
-async function ensurePluginDaemon(cli, dataDir, build, port) {
+async function ensurePluginDaemon(cli, dataDir, build, port, signal) {
   const checkVersion = health => {
     if (health.version !== build.version || health.buildId !== build.id ||
         !/^[a-f0-9-]{36}$/.test(health.generation ?? ""))
       throw new Error("DAEMON_VERSION_MISMATCH: the active FlowHub service belongs to a different build. Stop it before opening this plugin.");
     return { generation: health.generation, origin: health.origin };
   };
-  const running = await readyDaemon(dataDir);
+  const running = await readyDaemon(dataDir, 400, signal);
   if (running) return checkVersion(running);
 
   if (port === undefined) {
-    // After a crash the endpoint still records the port used by this workspace.
-    const endpoint = await daemonRecord(dataDir, "endpoint.json").catch(() => undefined);
-    if (Number.isInteger(endpoint?.port) && endpoint.port > 0 && endpoint.port <= 65535)
-      port = String(endpoint.port);
+    // A crash leaves the current endpoint. A clean shutdown leaves only a port hint.
+    for (const name of ["endpoint.json", "last-listen.json"]) {
+      const hint = await daemonRecord(dataDir, name).catch(() => undefined);
+      if (Number.isInteger(hint?.port) && hint.port > 0 && hint.port <= 65535) {
+        port = String(hint.port);
+        break;
+      }
+    }
   }
   // The launcher owns startup. The MCP bridge that follows still only forwards.
   const args = ["serve", "--data-dir", dataDir];
@@ -65,6 +75,7 @@ async function ensurePluginDaemon(cli, dataDir, build, port) {
   let startupError;
   const deadline = performance.now() + 20000;
   for (let attempt = 0; attempt < 2 && performance.now() < deadline; attempt++) {
+    signal?.throwIfAborted();
     const child = fork(cli, args, {
       detached: true,
       execArgv: [],
@@ -81,7 +92,7 @@ async function ensurePluginDaemon(cli, dataDir, build, port) {
     child.unref();
     try {
       do {
-        const ready = await readyDaemon(dataDir);
+        const ready = await readyDaemon(dataDir, 400, signal);
         if (ready) return checkVersion(ready);
         startupError = outcome.error;
         if (startupError && !startupError.startsWith("DAEMON_ALREADY_RUNNING:"))
@@ -89,7 +100,7 @@ async function ensurePluginDaemon(cli, dataDir, build, port) {
         // A contender may have lost to a daemon that was already shutting down.
         if (startupError && attempt === 0 &&
             !await lstat(join(dataDir, "daemon.lock")).then(() => true, error => error.code !== "ENOENT")) break;
-        await delay(100);
+        await delay(100, undefined, { signal });
       } while (performance.now() < deadline);
     } finally {
       if (child.connected) child.disconnect();
@@ -309,7 +320,7 @@ export async function main(args = process.argv.slice(2)) {
     connection = await readConnection(file, defaultDataDir());
   const cli = join(root, "dist/apps/daemon/src/cli.js");
   let preparing;
-  const prepareDaemon = () => preparing ??= ensurePluginDaemon(cli, connection.dataDir, build, values.port)
+  const prepareDaemon = signal => preparing ??= ensurePluginDaemon(cli, connection.dataDir, build, values.port, signal)
     .finally(() => { preparing = undefined; });
   if (command === "status") {
     console.log(JSON.stringify(await probePlugin(root, connection.dataDir, connection.tokenFile, build), null, 2));

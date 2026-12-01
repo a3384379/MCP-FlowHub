@@ -285,6 +285,10 @@ test("installation with a proven stale lock preserves the lock and user data", a
   assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
   const stale = JSON.stringify({ pid, createdAt: new Date().toISOString() });
   const path = join(options.dataDir, "daemon.lock");
+  for (const processBirth of ["win32:000", "linux:00000000-0000-0000-0000-000000000000:1", 1342975595]) {
+    await writeFile(path, JSON.stringify({ ...JSON.parse(stale), processBirth }));
+    await assert.rejects(installApplication(options), /INSTALL_DAEMON_LOCKED.*owner could not be verified/);
+  }
   await writeFile(path, stale);
   await put(options.payloadDir, "obsolete.txt", "new release");
   await assert.rejects(installApplication({ ...options, processInspector: async () => [{ ProcessId: pid }] }), /INSTALL_DAEMON_LOCKED/);
@@ -297,7 +301,7 @@ test("installation with a proven stale lock preserves the lock and user data", a
   await assert.rejects(installApplication({ ...options, progress: async (phase: string) => {
     if (phase === "Checking program file destinations")
       await writeFile(path, JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() }));
-  } }), /INSTALL_DAEMON_LOCKED.*still present/);
+  } }), /INSTALL_DAEMON_LOCKED.*changed/);
   assert.equal(await readFile(join(options.installDir, "app/obsolete.txt"), "utf8"), "old release");
   await writeFile(path, stale);
   await installApplication(options);
@@ -305,6 +309,47 @@ test("installation with a proven stale lock preserves the lock and user data", a
   assert.equal(await readFile(path, "utf8"), stale);
   await uninstallApplication(options);
   assert.equal(await readFile(path, "utf8"), stale);
+  assert.equal(await readFile(join(options.dataDir, "audit.json"), "utf8"), "SYNTHETIC_RETAIN_SENTINEL");
+});
+
+test("installer accepts a reused PID only with a distinct, verified Windows process birth", async (t) => {
+  const options = await fixture(t);
+  await installApplication(options);
+  const path = join(options.dataDir, "daemon.lock");
+  const processBirth = "win32:134297559530000000";
+  const id = "b".repeat(32);
+  const stale = JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString(), id, processBirth });
+  const matching = { ProcessId: process.pid, ProcessBirth: processBirth };
+  const reused = { ProcessId: process.pid, ProcessBirth: "win32:134297559530000001" };
+  await writeFile(path, stale);
+  await put(options.payloadDir, "obsolete.txt", "new release");
+
+  for (const records of [[], [matching], [{ ProcessId: process.pid }], [{ ...matching, ProcessBirth: "win32:000" }], [matching, reused]]) {
+    const simulate = { ...options, processInspector: async () => records };
+    await assert.rejects(installApplication(simulate), /INSTALL_DAEMON_LOCKED/);
+    await assert.rejects(uninstallApplication(simulate), /INSTALL_DAEMON_LOCKED/);
+  }
+  assert.equal(await readFile(path, "utf8"), stale);
+  assert.equal(await readFile(join(options.installDir, "app/obsolete.txt"), "utf8"), "old release");
+
+  const reuse = { ...options, processInspector: async (pid: number) => {
+    assert.equal(pid, process.pid);
+    return [reused];
+  } };
+  const replacedPath = `${path}.replacement`;
+  await writeFile(replacedPath, stale);
+  await assert.rejects(installApplication({ ...reuse, progress: async (phase: string, completed: number) => {
+    if (phase === "Checking program file destinations" && completed === 0) await rename(replacedPath, path);
+  } }), /INSTALL_DAEMON_LOCKED.*changed/);
+  assert.equal(await readFile(join(options.installDir, "app/obsolete.txt"), "utf8"), "old release");
+
+  const pending = `${path}.pending-${id}`;
+  await link(path, pending);
+  await installApplication(reuse);
+  assert.equal(await readFile(join(options.installDir, "app/obsolete.txt"), "utf8"), "new release");
+  await uninstallApplication(reuse);
+  assert.equal(await readFile(path, "utf8"), stale);
+  assert.equal(await readFile(pending, "utf8"), stale);
   assert.equal(await readFile(join(options.dataDir, "audit.json"), "utf8"), "SYNTHETIC_RETAIN_SENTINEL");
 });
 

@@ -2,6 +2,7 @@ import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import Database from "better-sqlite3";
 import { Repository } from "../../packages/persistence/src/repository.js";
+import { previewRetention } from "../../packages/persistence/src/retention.js";
 import { Vault } from "../../packages/security/src/index.js";
 import { Connectors } from "../../packages/mcp-connectors/src/registry.js";
 import { Engine } from "../../packages/workflow-core/src/engine.js";
@@ -221,6 +222,37 @@ test("restart preserves a live claim and expires an unresolved claim without fab
   } finally {
     await restarted.close();
   }
+});
+
+test("recovered checkpoints expire without polling and become eligible for retention", async t => {
+  for (const claimed of [false, true]) await t.test(claimed ? "claimed host tool" : "unclaimed analysis", async t => {
+    const f = await setup(t, claimed ? { kind: "host_tool", strict: true } : {});
+    if (claimed) claimCheckpoint(f);
+    await f.engine.close();
+    const deadline = Date.now() + 100;
+    const run = f.repo.get("runs", f.runId);
+    run.checkpoint.expiresAt = deadline;
+    f.repo.put("runs", f.runId, run);
+
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: deadline - 100 });
+    const restarted = new Engine(f.repo, f.vault, new Connectors(f.repo, f.vault));
+    try {
+      restarted.recover();
+      t.mock.timers.tick(99);
+      assert.equal(f.repo.get("runs", f.runId).state, "WAITING_AGENT");
+      t.mock.timers.tick(1);
+      const expired = f.repo.get("runs", f.runId);
+      assert.equal(expired.state, claimed ? "OUTCOME_UNKNOWN" : "FAILED");
+      assert.equal(expired.errorCode, claimed ? "OUTCOME_UNKNOWN" : "CHECKPOINT_EXPIRED");
+      assert.equal(expired.checkpoint, undefined);
+      assert.equal(expired.updatedAt, new Date(deadline).toISOString());
+      assert.equal(f.repo.activeRunCount(), 0);
+      assert.equal(f.repo.events(f.runId).at(-1)?.type, claimed ? "HOST_TOOL_FAILED" : "CHECKPOINT_EXPIRED");
+      assert.deepEqual(previewRetention(f.repo, deadline + 7 * 86400000 + 1).resultRuns, [run.id]);
+    } finally {
+      await restarted.close();
+    }
+  });
 });
 
 test("competing claims allow one grant and a cancel retracts that grant", async t => {

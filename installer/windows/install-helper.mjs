@@ -20,6 +20,8 @@ const product = "MCP-FlowHub";
 const markerName = ".flowhub-install.json";
 const ownedRootFiles = ["flowhub.cmd", "installer-helper.mjs", "NSIS-COPYING.txt", "NSIS-NOTICE.txt"];
 const autostartPayload = "scripts/windows-autostart.mjs";
+const windowsProcessBirth = /^win32:[1-9]\d{0,18}$/;
+const isPid = pid => Number.isInteger(pid) && pid > 0 && pid <= 0x7fffffff;
 const normalize = (path) => resolve(path).toLowerCase();
 const contains = (parent, child) => {
   const value = relative(normalize(parent), normalize(child));
@@ -83,7 +85,7 @@ async function stateAt(installDir) {
   return state;
 }
 
-export async function inspectWindowsProcesses() {
+export async function inspectWindowsProcesses(lockPid) {
   const systemRoot = process.env.SystemRoot ?? "C:\\Windows";
   const system32 = join(systemRoot, "System32");
   const powershellHome = join(system32, "WindowsPowerShell", "v1.0");
@@ -95,7 +97,22 @@ export async function inspectWindowsProcesses() {
   const started = Date.now();
   await diagnostic("process-inspection-start");
   try {
-    const command = "$ErrorActionPreference='Stop'; function Write-Phase($phase) { if($env:FLOWHUB_INSTALLER_DIAGNOSTICS) { try { [IO.File]::AppendAllText($env:FLOWHUB_INSTALLER_DIAGNOSTICS+'.powershell.log',[DateTime]::UtcNow.ToString('o')+' '+$phase+[Environment]::NewLine) } catch {} } }; Write-Phase 'started'; [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false); Write-Phase 'query-start'; $records=@(Get-CimInstance -Query 'SELECT ProcessId,ExecutablePath,CommandLine FROM Win32_Process' -ErrorAction Stop | Select-Object ProcessId,ExecutablePath,CommandLine); Write-Phase 'query-complete'; $records | ConvertTo-Json -Compress; Write-Phase 'output-complete'";
+    const command = [
+      "$ErrorActionPreference='Stop';",
+      "function Write-Phase($phase) { if($env:FLOWHUB_INSTALLER_DIAGNOSTICS) { try { [IO.File]::AppendAllText($env:FLOWHUB_INSTALLER_DIAGNOSTICS+'.powershell.log',[DateTime]::UtcNow.ToString('o')+' '+$phase+[Environment]::NewLine) } catch {} } };",
+      "Write-Phase 'started'; [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false);",
+      "Write-Phase 'query-start';",
+      "$records=@(Get-CimInstance -Query 'SELECT ProcessId,ExecutablePath,CommandLine FROM Win32_Process' -ErrorAction Stop | Select-Object ProcessId,ExecutablePath,CommandLine);",
+      `$lockPid = ${isPid(lockPid) ? lockPid : 0};`,
+      // Use the same exact Windows file time as the daemon's lock record.
+      "if ($lockPid -gt 0) { foreach ($record in $records) {",
+      "if ($record.ProcessId -ne $lockPid) { continue };",
+      "$owner = $null; $birth = $null;",
+      "try { $owner = [System.Diagnostics.Process]::GetProcessById($lockPid); $birth = 'win32:' + $owner.StartTime.ToUniversalTime().ToFileTimeUtc().ToString([Globalization.CultureInfo]::InvariantCulture) } catch {} finally { if ($null -ne $owner) { $owner.Dispose() } };",
+      "if ($null -ne $birth) { $record | Add-Member -NotePropertyName ProcessBirth -NotePropertyValue $birth };",
+      "} };",
+      "Write-Phase 'query-complete'; $records | ConvertTo-Json -Compress; Write-Phase 'output-complete'",
+    ].join(" ");
     const execution = execWithoutInput(powershell, ["-NoProfile", "-NonInteractive", "-InputFormat", "None", "-OutputFormat", "Text", "-Command", command],
     { windowsHide: true, timeout: 60_000, maxBuffer: 16 * 1024 * 1024,
       // Installer smoke deliberately removes global Node/npm from PATH. Give
@@ -129,7 +146,7 @@ export function assertProcessesStopped(records, installDir, selfPid = process.pi
   }
 }
 
-async function stoppedDaemonLock(dataDir) {
+async function readDaemonLock(dataDir) {
   const path = join(dataDir, "daemon.lock");
   const before = await stat(path, { bigint: true });
   if (!before) return null;
@@ -143,30 +160,46 @@ async function stoppedDaemonLock(dataDir) {
   } catch {
     fail("INSTALL_DAEMON_LOCKED", unknownOwner);
   }
-  const pid = owner?.pid;
-  if (!Number.isInteger(pid) || pid <= 0 || pid > 0x7fffffff ||
-      typeof owner.createdAt !== "string" || !Number.isFinite(Date.parse(owner.createdAt)))
+  const { pid, processBirth, createdAt, id } = owner ?? {};
+  if (!isPid(pid) || typeof createdAt !== "string" || !Number.isFinite(Date.parse(createdAt)) ||
+      (processBirth !== undefined && (typeof processBirth !== "string" || !windowsProcessBirth.test(processBirth))))
     fail("INSTALL_DAEMON_LOCKED", unknownOwner);
   // The daemon publishes a complete file via an exclusive hard link. Accept
   // its other name only when it is the exact pending file for this record.
-  const alias = before.nlink === 2n && typeof owner.id === "string" && /^[a-f0-9]{32}$/.test(owner.id)
-    ? await stat(`${path}.pending-${owner.id}`, { bigint: true }) : undefined;
+  const alias = before.nlink === 2n && typeof id === "string" && /^[a-f0-9]{32}$/.test(id)
+    ? await stat(`${path}.pending-${id}`, { bigint: true }) : undefined;
   const info = await stat(path, { bigint: true });
   if (!info?.isFile() || info.ino !== before.ino || info.dev !== before.dev ||
       info.size !== before.size || info.mtimeNs !== before.mtimeNs ||
       (info.nlink !== 1n && !(info.nlink === 2n && alias?.isFile() &&
         alias.ino === info.ino && alias.dev === info.dev)))
     fail("INSTALL_DAEMON_LOCKED", unknownOwner);
-  try {
-    process.kill(pid, 0);
-  } catch (error) {
-    if (error.code === "ESRCH") return { contents, pid, info };
-    fail("INSTALL_DAEMON_LOCKED", unknownOwner);
-  }
-  fail("INSTALL_DAEMON_LOCKED", "The PID recorded in daemon.lock is still present. Close FlowHub and Codex before retrying.");
+  return { contents, pid, processBirth, info };
 }
 
-export async function preflight({ installDir, dataDir, processInspector = inspectWindowsProcesses, requireInstalled = false }) {
+async function recheckDaemonLock(dataDir, observed, lockProcesses) {
+  const current = await readDaemonLock(dataDir);
+  if (!current) return null;
+  if (!observed || current.contents !== observed.contents ||
+      current.info.ino !== observed.info.ino || current.info.dev !== observed.info.dev ||
+      current.info.mtimeNs !== observed.info.mtimeNs)
+    fail("INSTALL_DAEMON_LOCKED", "The daemon lock changed during the operation. Keep FlowHub and Codex closed and retry.");
+
+  // A verified birth mismatch remains valid for this same lock even if the
+  // process occupying its old PID subsequently exits.
+  if (lockProcesses.length === 1) {
+    const birth = lockProcesses[0].ProcessBirth;
+    if (current.processBirth && typeof birth === "string" && windowsProcessBirth.test(birth) && birth !== current.processBirth)
+      return current;
+  }
+  if (lockProcesses.length === 0) {
+    try { process.kill(current.pid, 0); }
+    catch (error) { if (error.code === "ESRCH") return current; }
+  }
+  fail("INSTALL_DAEMON_LOCKED", "The PID recorded in daemon.lock is still present or its owner could not be verified. Close FlowHub and Codex before retrying.");
+}
+
+async function inspectInstallation({ installDir, dataDir, processInspector = inspectWindowsProcesses, requireInstalled = false }) {
   if (process.platform === "win32") validateWindowsPaths(installDir, dataDir);
   else if (!isAbsolute(installDir) || !isAbsolute(dataDir) || contains(installDir, dataDir) || contains(dataDir, installDir))
     fail("INSTALL_PATH_UNSAFE", "Program and data directories must be separate absolute directories.");
@@ -180,16 +213,17 @@ export async function preflight({ installDir, dataDir, processInspector = inspec
     fail("INSTALL_OWNER_INVALID", "The recorded data directory differs from the expected independent data directory.");
   if (!requireInstalled && state && !state.payloadFiles.includes(autostartPayload) && await stat(join(installDir, "autostart.mjs")))
     fail("INSTALL_FILE_COLLISION", "An unmanaged file conflicts with the Windows autostart helper.");
-  const observed = await stoppedDaemonLock(dataDir);
-  const records = await processInspector();
+  const observed = await readDaemonLock(dataDir);
+  const records = await processInspector(observed?.processBirth ? observed.pid : undefined);
   assertProcessesStopped(records, installDir);
-  const current = await stoppedDaemonLock(dataDir);
-  if (current && (!observed || current.contents !== observed.contents ||
-      current.info.ino !== observed.info.ino || current.info.dev !== observed.info.dev ||
-      records.some(record => record.ProcessId === current.pid)))
-    fail("INSTALL_DAEMON_LOCKED", "The daemon lock changed or its PID appeared during process inspection. Keep FlowHub and Codex closed and retry.");
-  if (current) await diagnostic("stale-daemon-lock-retained");
-  return state;
+  const lockProcesses = observed ? records.filter(record => record.ProcessId === observed.pid) : [];
+  const lock = await recheckDaemonLock(dataDir, observed, lockProcesses);
+  if (lock) await diagnostic("stale-daemon-lock-retained");
+  return { state, lock, lockProcesses };
+}
+
+export async function preflight(options) {
+  return (await inspectInstallation(options)).state;
 }
 
 async function checkPayloadFiles(root, fileList, progress) {
@@ -323,7 +357,7 @@ export async function installApplication(options) {
       contains(installDir, payloadDir) || contains(dataDir, payloadDir))
     fail("INSTALL_PATH_UNSAFE", "The extracted files must be separate from program and user data directories.");
   await progress?.("Checking FlowHub processes and directories");
-  const previous = await preflight(options);
+  const { state: previous, lock, lockProcesses } = await inspectInstallation(options);
   const emptyDirectories = await checkPayloadFiles(payloadDir, payloadFiles, progress);
   const appDir = join(installDir, "app");
   const oldFiles = new Set(previous?.payloadFiles ?? []);
@@ -355,7 +389,7 @@ export async function installApplication(options) {
   }
   // Record ownership before copying, so an interrupted installation can be
   // repaired or removed without broad recursive deletion. User data is untouched.
-  await stoppedDaemonLock(dataDir);
+  await recheckDaemonLock(dataDir, lock, lockProcesses);
   const state = { formatVersion: 1, product, version, installDir: resolve(installDir), dataDir: resolve(dataDir),
     phase: "installing", payloadFiles: [...new Set([...oldFiles, ...newFiles])].sort() };
   await atomicWrite(join(installDir, markerName), JSON.stringify(state, null, 2));
@@ -406,7 +440,7 @@ export async function installApplication(options) {
 }
 
 export async function uninstallApplication(options) {
-  const state = await preflight({ ...options, requireInstalled: true });
+  const { state, lock, lockProcesses } = await inspectInstallation({ ...options, requireInstalled: true });
   const appDir = join(options.installDir, "app");
   const hasAutostart = state.payloadFiles.includes(autostartPayload);
   const rootFiles = hasAutostart ? [...ownedRootFiles, "autostart.mjs"] : ownedRootFiles;
@@ -424,7 +458,7 @@ export async function uninstallApplication(options) {
     const info = await stat(target);
     if (info && !info.isFile()) fail("INSTALL_OWNER_INVALID", "A managed program file was replaced by a directory; no files were removed.");
   }
-  await stoppedDaemonLock(options.dataDir);
+  await recheckDaemonLock(options.dataDir, lock, lockProcesses);
   if (process.platform === "win32" && hasAutostart) {
     await windowsAutostart("disable", { programDir: appDir, dataDir: options.dataDir });
   }

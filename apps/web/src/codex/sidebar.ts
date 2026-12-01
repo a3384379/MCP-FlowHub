@@ -172,12 +172,23 @@ let showingHelp = false;
 let openedWorkspace = false;
 let initialized = false;
 let activeTab = "workflows";
+let workspaceRequest = 0;
 
 async function call<T>(name: SidebarTool, args: Record<string, unknown>) {
-  const response = await app.callServerTool({ name, arguments: args });
+  const request = workspaceRequest;
+  let response;
+  try {
+    response = await app.callServerTool({ name, arguments: args });
+  } catch (error) {
+    if (request === workspaceRequest) connectionFailed(error);
+    throw error;
+  }
   const data = response.structuredContent as { error?: { code: string; message: string } } | undefined;
   if (response.isError || data?.error) {
-    throw new Error(data?.error ? data.error.code + " · " + data.error.message : "MCP 工具调用失败。");
+    const error = new Error(data?.error ? data.error.code + " · " + data.error.message : "MCP 工具调用失败。");
+    if (request === workspaceRequest && response._meta?.["flowhub/connection-error"] === true)
+      connectionFailed(error);
+    throw error;
   }
   if (!data) throw new Error("FlowHub 未返回结构化结果。");
   return data as T;
@@ -207,8 +218,7 @@ function receive(result: WorkspaceResult) {
   const content = result.structuredContent as { opened?: boolean; excerpts?: unknown } | undefined;
   const list = result._meta?.["flowhub/workflows"] as WorkflowList | undefined;
   if (content?.opened === true && Array.isArray(list?.items)) {
-    if (result._meta?.["flowhub/workspace-url"] !== undefined)
-      setWorkspaceUrl(result._meta["flowhub/workspace-url"]);
+    setWorkspaceUrl(result._meta?.["flowhub/workspace-url"]);
     workspace = list;
     renderWorkflows();
     openedWorkspace = true;
@@ -216,37 +226,38 @@ function receive(result: WorkspaceResult) {
     connected.hidden = true;
     retry.hidden = true;
     showTab(activeTab);
+    return true;
   } else if (!openedWorkspace && Array.isArray(content?.excerpts)) {
     showingHelp = true;
     connected.textContent = "帮助查询结果已返回对话。";
     retry.hidden = true;
-  } else if (!openedWorkspace && result.isError) {
-    connectionError = workspaceError(result);
-    connected.textContent = connectionError;
-    retry.hidden = false;
+  } else if (result.isError && (!openedWorkspace || result._meta?.["flowhub/connection-error"] === true)) {
+    connectionFailed(new Error(workspaceError(result)));
   }
+  return false;
 }
 async function reloadWorkflows() {
-  const response = await app.callServerTool({ name: "project_help_search", arguments: {} });
-  if (response.isError || !response._meta?.["flowhub/workflows"]) {
-    throw new Error(workspaceError(response));
+  const request = ++workspaceRequest;
+  try {
+    const response = await app.callServerTool({ name: "project_help_search", arguments: {} });
+    if (request !== workspaceRequest) return false;
+    if (response.isError || !receive(response)) throw new Error(workspaceError(response));
+    return true;
+  } catch (error) {
+    if (request === workspaceRequest) connectionFailed(error);
+    return false;
   }
-  receive(response);
 }
 function connectionFailed(error: unknown) {
+  workspaceRequest++;
+  connectionError = message(error);
   setWorkspaceUrl(undefined);
   connected.hidden = false;
-  connected.textContent = message(error);
+  connected.textContent = connectionError;
   retry.hidden = false;
 }
 async function verifyManagementAddress() {
-  try {
-    await reloadWorkflows();
-    return workspaceUrl.value !== "";
-  } catch (error) {
-    connectionFailed(error);
-    return false;
-  }
+  return await reloadWorkflows() && workspaceUrl.value !== "";
 }
 app.ontoolresult = receive;
 for (const name of ["workflows", "capabilities"]) {
@@ -260,10 +271,7 @@ const refresh = element<HTMLButtonElement>("reload");
 refresh.addEventListener("click", async () => {
   refresh.disabled = true;
   try {
-    await reloadWorkflows();
-    if (selectedId) await selectWorkflow(selectedId);
-  } catch (error) {
-    connectionFailed(error);
+    if (await reloadWorkflows() && selectedId) await selectWorkflow(selectedId);
   } finally {
     refresh.disabled = false;
   }
@@ -320,16 +328,18 @@ function operationKey() {
 }
 async function selectWorkflow(id: string) {
   const request = ++selectionRequest;
+  const previous = selection?.id === id ? selection : undefined;
   selectedId = id;
-  selection = undefined;
   renderWorkflows();
-  draftBody.hidden = true;
+  if (!previous) {
+    selection = undefined;
+    draftBody.hidden = true;
+  }
   draftMessage.textContent = "正在读取草稿…";
   try {
     const data = await call<Draft>("workflow_draft_get", { workflowId: id });
     if (request !== selectionRequest) return;
     const draft = data.draft;
-    selection = { id, revision: data.revision };
     element("draft-name").textContent = draft.name;
     element("draft-revision").textContent = "草稿 r" + data.revision;
     element("draft-description").textContent = draft.description;
@@ -338,12 +348,15 @@ async function selectWorkflow(id: string) {
       draft.edges.filter(edge => edge.source === node.id).map(edge =>
         " → " + (draft.nodes.find(target => target.id === edge.target)?.title ?? edge.target)).join(""),
     )));
-    issues.replaceChildren(...data.issues.map(formatIssue));
-    cases.replaceChildren();
-    testSummary.textContent = "";
+    if (previous?.revision !== data.revision) {
+      selection = { id, revision: data.revision };
+      issues.replaceChildren(...data.issues.map(formatIssue));
+      cases.replaceChildren();
+      testSummary.textContent = "";
+      refreshTest.hidden = true;
+      setTestBusy(false);
+    }
     draftMessage.textContent = "";
-    refreshTest.hidden = true;
-    setTestBusy(false);
     draftBody.hidden = false;
   } catch (error) {
     if (request === selectionRequest) draftMessage.textContent = message(error);
@@ -435,6 +448,7 @@ const more = element<HTMLButtonElement>("more");
 let capFilter: { query: string; kind: string } | undefined;
 let nextCursor: string | null = null;
 let searchRequest = 0;
+let capabilityLoadFailed = false;
 async function searchCapabilities(moreResults = false) {
   const request = ++searchRequest;
   const args = moreResults ? capFilter! : { kind: kind.value, query: capQuery.value.trim() };
@@ -449,6 +463,7 @@ async function searchCapabilities(moreResults = false) {
       ...args, limit: 25, ...(moreResults ? { cursor: nextCursor } : {}),
     });
     if (request !== searchRequest) return;
+    capabilityLoadFailed = false;
     nextCursor = data.nextCursor;
     for (const capability of data.items) {
       const display = capability.discovery?.presentation ?? capability.presentation;
@@ -470,6 +485,7 @@ async function searchCapabilities(moreResults = false) {
     more.hidden = !nextCursor;
   } catch (error) {
     if (request === searchRequest) {
+      capabilityLoadFailed = true;
       capMessage.textContent = message(error);
       if (moreResults && nextCursor) more.hidden = false;
     }
@@ -494,8 +510,9 @@ async function connect() {
           retry.hidden = false;
         }
       }, 2500);
-    } else {
-      await reloadWorkflows();
+    } else if (await reloadWorkflows()) {
+      if (activeTab === "workflows" && selectedId && !selection) await selectWorkflow(selectedId);
+      if (activeTab === "capabilities" && capabilityLoadFailed) await searchCapabilities();
     }
   } catch (error) {
     connectionFailed(error);

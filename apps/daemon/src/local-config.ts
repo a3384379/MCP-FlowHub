@@ -8,11 +8,12 @@ import {
   unlink,
   chmod,
   lstat,
+  stat,
   mkdtemp,
   rename,
   rm,
 } from "node:fs/promises";
-import type { BigIntStats } from "node:fs";
+import { constants, type BigIntStats } from "node:fs";
 import { execFile } from "node:child_process";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -291,12 +292,12 @@ export async function loadOrCreateToken(dir: string): Promise<string> {
       await rm(staged, { force: true }).catch(() => {});
     }
   }
-  await chmod(path, 0o600);
-  const token = (await readFile(path, "utf8")).trim();
-  if (!/^[a-f0-9]{64}$/.test(token))
+  const token = (await readSmallLocalFile(path, 1024))?.trim();
+  if (token === undefined || !/^[a-f0-9]{64}$/.test(token))
     throw new Error(
       "TOKEN_FILE_INVALID: expected a generated local execution token.",
     );
+  await chmod(path, 0o600);
   return token;
 }
 export function tokenMatches(
@@ -312,22 +313,58 @@ export function bootAuthorizationToken(token: string, bootId: string): string {
   return createHmac("sha256", token).update("flowhub-daemon-boot:" + bootId).digest("hex");
 }
 
+async function readSmallLocalFile(path: string, limit: number, followSymlink = false): Promise<string | undefined> {
+  // Custom token references may point through a symlink to a regular file.
+  if (!(await (followSymlink ? stat(path) : lstat(path))).isFile()) return;
+  const flags = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (followSymlink ? 0 : constants.O_NOFOLLOW ?? 0);
+  const file = await open(path, flags);
+  try {
+    const info = await file.stat();
+    if (!info.isFile() || info.size > limit) return;
+    const buffer = Buffer.alloc(limit + 1);
+    const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
+    if (bytesRead !== info.size) return;
+    return buffer.toString("utf8", 0, bytesRead);
+  } finally {
+    await file.close();
+  }
+}
+
+async function readDaemonRecord(path: string): Promise<Record<string, unknown> | undefined> {
+  const contents = await readSmallLocalFile(path, 1024);
+  if (!contents) return;
+  const data: unknown = JSON.parse(contents);
+  if (data && typeof data === "object" && !Array.isArray(data))
+    return data as Record<string, unknown>;
+}
+
+/** Cheap liveness hint for an already authenticated connection. Fresh connections still verify daemon health. */
+export async function readLiveDaemonIdentity(dir: string) {
+  try {
+    const [endpoint, lock] = await Promise.all([
+      readDaemonRecord(join(dir, "endpoint.json")),
+      readDaemonRecord(join(dir, "daemon.lock")),
+    ]);
+    if (!endpoint || endpoint.pid !== lock?.pid) return;
+    const { pid, port, bootId } = endpoint;
+    if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0 || pid > 0x7fffffff ||
+        typeof port !== "number" || !Number.isInteger(port) || port <= 0 || port > 65535 ||
+        typeof bootId !== "string" || !bootId) return;
+    process.kill(pid, 0);
+    return { generation: bootId, origin: `http://127.0.0.1:${port}` };
+  } catch {
+    // Missing, replaced or unreadable records force full lifecycle verification.
+  }
+}
+
 async function readLocalEndpoint(dir: string) {
   try {
-    const endpoint: unknown = JSON.parse(
-      await readFile(join(dir, "endpoint.json"), "utf8"),
-    );
-    if (
-      !endpoint ||
-      typeof endpoint !== "object" ||
-      !("port" in endpoint) ||
-      !Number.isInteger(endpoint.port) ||
-      Number(endpoint.port) < 1 ||
-      Number(endpoint.port) > 65535
-    )
+    const endpoint = await readDaemonRecord(join(dir, "endpoint.json"));
+    const port = endpoint?.port;
+    if (typeof port !== "number" || !Number.isInteger(port) || port < 1 || port > 65535)
       throw new Error("invalid endpoint");
-    const bootId = "bootId" in endpoint && typeof endpoint.bootId === "string" ? endpoint.bootId : undefined;
-    return { origin: new URL(`http://127.0.0.1:${endpoint.port}/`), bootId };
+    const bootId = typeof endpoint?.bootId === "string" ? endpoint.bootId : undefined;
+    return { origin: new URL(`http://127.0.0.1:${port}/`), bootId };
   } catch {
     throw new Error(
       "DAEMON_UNAVAILABLE: run flowhub serve first, using the same --data-dir.",
@@ -348,10 +385,8 @@ export async function readEndpoint(
   if (expected && (origin.origin !== expected.origin || bootId !== expected.generation))
     throw new Error("DAEMON_ENDPOINT_CHANGED: the configured endpoint changed during connection.");
   try {
-    const token = (
-      await readFile(tokenFile ?? join(dir, "execution-token"), "utf8")
-    ).trim();
-    if (!/^[a-f0-9]{64}$/.test(token)) throw new Error("invalid token");
+    const token = (await readSmallLocalFile(tokenFile ?? join(dir, "execution-token"), 1024, tokenFile !== undefined))?.trim();
+    if (token === undefined || !/^[a-f0-9]{64}$/.test(token)) throw new Error("invalid token");
     return { url: new URL("mcp", origin).href, token };
   } catch {
     throw new Error(

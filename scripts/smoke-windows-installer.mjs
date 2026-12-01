@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { verifyBundle } from "./verify-release.mjs";
 import { assertWindowsBuild } from "./windows-installer.mjs";
-import { execWithoutInput } from "../installer/windows/install-helper.mjs";
+import { execWithoutInput, inspectWindowsProcesses } from "../installer/windows/install-helper.mjs";
 import { windowsAutostart } from "../installer/windows/autostart.mjs";
 import { windowsTestEnvironment } from "./windows-test-environment.mjs";
 import { Client } from "@modelcontextprotocol/client";
@@ -214,10 +214,19 @@ try {
 
   await runSetup(join(temporary, "second installation"), 21);
   const lockPath = join(dataDir, "daemon.lock");
-  const departed = spawn(runtime, ["-e", ""], { env, stdio: "ignore", windowsHide: true });
-  assert.deepEqual(await once(departed, "exit"), [0, null]);
-  assert.throws(() => process.kill(departed.pid, 0), { code: "ESRCH" });
-  const staleLock = JSON.stringify({ pid: departed.pid, createdAt: new Date().toISOString() });
+  // Simulate a stale lock whose PID now belongs to this unrelated test runner.
+  // First prove the installer protects a lock with the runner's real birth.
+  const runner = (await inspectWindowsProcesses(process.pid)).find(record => record.ProcessId === process.pid);
+  assert.match(runner?.ProcessBirth, /^win32:[1-9]\d{0,18}$/);
+  const lockOwner = { pid: process.pid, createdAt: new Date().toISOString(), processBirth: runner.ProcessBirth };
+  const matchingLock = JSON.stringify(lockOwner);
+  await writeFile(lockPath, matchingLock);
+  await runSetup(installDir, 20);
+  await runUninstall(20);
+  assert.equal(await readFile(lockPath, "utf8"), matchingLock);
+
+  const olderBirth = BigInt(runner.ProcessBirth.slice("win32:".length)) - 1n;
+  const staleLock = JSON.stringify({ ...lockOwner, processBirth: `win32:${olderBirth}` });
   await writeFile(lockPath, staleLock);
   installationTimes.reinstallMs = await runSetup(installDir);
   assert.equal(await readFile(lockPath, "utf8"), staleLock);
@@ -240,9 +249,15 @@ try {
   assert.equal(identityAfterRestart.instanceId, identityBeforeReinstall.instanceId);
   assert.equal(identityAfterRestart.boots, identityBeforeReinstall.boots + 1);
   checks.push("single per-user installation; same-version reinstall preserves database bytes, instance ID, token and extra files");
-  checks.push("EXE reinstall accepts and preserves a proven stale daemon lock; the installed daemon recovers it at startup");
+  checks.push("EXE refuses a matching process birth, accepts and preserves a lock with a reused PID, and the installed daemon recovers it at startup");
 
+  const departed = spawn(runtime, ["-e", ""], { env, stdio: "ignore", windowsHide: true });
+  assert.deepEqual(await once(departed, "exit"), [0, null]);
+  assert.throws(() => process.kill(departed.pid, 0), { code: "ESRCH" });
+  const legacyLock = JSON.stringify({ pid: departed.pid, createdAt: new Date().toISOString() });
+  await writeFile(lockPath, legacyLock);
   await runUninstall();
+  assert.equal(await readFile(lockPath, "utf8"), legacyLock);
   installed = false;
   assert.equal((await windowsAutostart("status", scheduledInstance)).state, "disabled");
   autostartRegistered = false;

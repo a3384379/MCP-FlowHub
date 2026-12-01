@@ -38,6 +38,9 @@ class RestrictedToolValidator extends AjvJsonSchemaValidator {
     return super.getValidator<T>(schema);
   }
 }
+function isHttpAuthError(error: unknown): boolean {
+  return error instanceof SdkHttpError && [401, 403].includes(error.status);
+}
 export class Connectors {
   private discoveryDisposals=new Map<AbortController,Promise<void>>();
   async closeDiscovery(){for(const controller of this.discoveryDisposals.keys())controller.abort();await Promise.allSettled(this.discoveryDisposals.values());}
@@ -196,8 +199,10 @@ export class Connectors {
         },
       },
     );
-    client.onerror = () => {
-      void client.close();
+    client.onerror = (error) => {
+      // The request will reject with the HTTP error. Closing here would
+      // replace it with the SDK's generic connection-closed error.
+      if (!isHttpAuthError(error)) void client.close();
     };
     try {
       const transport = this.transport(c);
@@ -220,7 +225,7 @@ export class Connectors {
     } catch (e) {
       await client.close();
       if (e instanceof HubError) throw e;
-      if (e instanceof SdkHttpError && [401, 403].includes(e.status))
+      if (isHttpAuthError(e))
         throw new HubError(
           "AUTH_REQUIRED",
           "Downstream authentication or authorization denied; no fallback attempted.",
@@ -481,13 +486,19 @@ export class Connectors {
           422,
           { dispatched: false },
         );
-      if (error instanceof SdkHttpError && [401, 403].includes(error.status))
+      if (isHttpAuthError(error)) {
+        if (dispatched) throw new HubError(
+          "OUTCOME_UNKNOWN",
+          "Downstream authorization changed after dispatch; the outcome could not be established.",
+          422,
+        );
         throw new HubError(
           "AUTH_REQUIRED",
           "Downstream authentication denied; no downgrade attempted.",
           401,
           { dispatched: false },
         );
+      }
       if (error instanceof HubError && !dispatched)
         error.details = { dispatched: false };
       throw error;

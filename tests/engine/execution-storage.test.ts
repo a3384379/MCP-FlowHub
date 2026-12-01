@@ -297,3 +297,134 @@ test("the first read of an expired checkpoint preserves its durable state when e
   assert.deepEqual(engine.repo.get("runs", runId), stored);
   assert.deepEqual(engine.status(runId).events, waiting.events);
 });
+
+test("clean shutdown commits an in-flight result and resumes at the next node without replay", async t => {
+  const { daemon, start } = await fixture(t);
+  const { engine } = daemon;
+  const originalCall = engine.connectors.call.bind(engine.connectors);
+  let releaseResult!: () => void;
+  let obtainedResult!: () => void;
+  let releaseApplication!: () => void;
+  const gate = new Promise<void>(resolve => { releaseResult = resolve; });
+  const resultReady = new Promise<void>(resolve => { obtainedResult = resolve; });
+  const applicationGate = new Promise<void>(resolve => { releaseApplication = resolve; });
+  const closeApplication = daemon.application.close.bind(daemon.application);
+  daemon.application.close = async () => {
+    await applicationGate;
+    await closeApplication();
+  };
+  engine.connectors.call = async (...args) => {
+    const result = await originalCall(...args);
+    obtainedResult();
+    await gate;
+    return result;
+  };
+  const { runId } = engine.start(request("clean-shutdown"));
+  try {
+    await resultReady;
+    const closing = daemon.close();
+    releaseResult();
+    const stored = await until(() => {
+      const run = engine.repo.get("runs", runId);
+      return run?.steps.log === "SUCCEEDED" ? run : undefined;
+    });
+    assert.equal(stored.state, "RUNNING");
+    assert.equal(stored.steps.log, "SUCCEEDED");
+    assert.equal(stored.dispatch, undefined);
+    assert.equal(stored.toolCalls, 1);
+    assert.equal(engine.repo.attemptsForRun(runId)[0]?.state, "SUCCEEDED");
+    assert.equal(engine.repo.events(runId).at(-1)?.type, "TOOL_SUCCEEDED");
+    releaseApplication();
+    await closing;
+  } finally {
+    releaseResult();
+    releaseApplication();
+  }
+  const restarted = await start();
+  const recovered = await until(() => {
+    const status = restarted.engine.status(runId);
+    return status.checkpoint ? status : undefined;
+  });
+  assert.equal(recovered.state, "WAITING_AGENT");
+  assert.equal(recovered.steps.log, "SUCCEEDED");
+  assert.equal(restarted.engine.repo.attemptsForRun(runId).length, 1);
+  assert.equal(recovered.artifacts.length, 1);
+});
+
+test("expired, abandoned checkpoints cannot exhaust the active-run budget", async t => {
+  const { daemon } = await fixture(t);
+  const { engine } = daemon;
+  const { runId } = engine.start(request("abandoned-source"));
+  await until(() => engine.status(runId).checkpoint);
+  const stored = engine.repo.get("runs", runId);
+  const expiresAt = Date.now() - 1;
+  engine.repo.tx(() => {
+    for (let i = 0; i < 99; i++) {
+      const id = "abandoned-" + i;
+      engine.repo.insert("runs", id, {
+        ...stored, id, checkpoint: { ...stored.checkpoint, expiresAt },
+      });
+    }
+  });
+  assert.equal(engine.repo.activeRunCount(), 100);
+  const fresh = engine.start(request("after-abandoned"));
+  assert.equal(fresh.state, "QUEUED");
+  assert.equal(engine.repo.activeRunCount(), 2);
+  assert.equal(engine.repo.get("runs", runId).state, "WAITING_AGENT");
+  const abandoned = engine.repo.get("runs", "abandoned-0");
+  assert.equal(abandoned.state, "FAILED");
+  assert.equal(abandoned.errorCode, "CHECKPOINT_EXPIRED");
+  assert.equal(abandoned.checkpoint, undefined);
+  assert.equal(engine.repo.events(abandoned.id).at(-1)?.type, "CHECKPOINT_EXPIRED");
+});
+
+test("review idempotency pins the original run and records one audit entry across legacy replay", async t => {
+  const { daemon } = await fixture(t);
+  const { engine } = daemon;
+  const cancelled = (key: string) => {
+    const run = engine.start(request(key));
+    engine.cancel({ runId: run.runId, expectedRevision: run.revision, idempotencyKey: "cancel-" + key });
+    return run.runId;
+  };
+  const first = cancelled("review-source-one"), second = cancelled("review-source-two");
+  const review = { reason: "Synthetic review", idempotencyKey: "review-new-run" };
+  const auditCount = () => engine.repo.db.prepare(
+    "SELECT COUNT(*) FROM audit_events WHERE json_extract(body, '$.action')='review'",
+  ).pluck().get();
+
+  assert.throws(() => engine.review(first, { ...review, idempotencyKey: "review-source-one" }), {
+    code: "IDEMPOTENCY_CONFLICT",
+  });
+  assert.equal(auditCount(), 0);
+  const created = engine.review(first, review);
+  assert.equal(engine.repo.get("runs", created.runId).retryOfRunId, first);
+  assert.deepEqual(engine.review(first, review), created);
+  assert.throws(() => engine.review(second, review), { code: "IDEMPOTENCY_CONFLICT" });
+  assert.throws(() => engine.review(first, { ...review, reason: "Different review" }), { code: "IDEMPOTENCY_CONFLICT" });
+
+  // Reproduce the old schema contents: the audit row and start receipt exist,
+  // but review requests were not tracked separately from ordinary starts.
+  assert.equal(engine.repo.db.prepare("DELETE FROM commands WHERE operation='review' AND key=?")
+    .run(review.idempotencyKey).changes, 1);
+  assert.throws(() => engine.review(second, review), { code: "IDEMPOTENCY_CONFLICT" });
+  assert.deepEqual(engine.review(first, review), created);
+  assert.equal(engine.repo.all("runs").length, 3);
+  assert.equal(auditCount(), 1);
+});
+
+test("review audit, child run and start receipt roll back together when the review receipt fails", async t => {
+  const { daemon, diagnostics } = await fixture(t);
+  const { engine } = daemon;
+  const original = engine.start(request("review-atomic-source"));
+  engine.cancel({ runId: original.runId, expectedRevision: original.revision, idempotencyKey: "review-atomic-cancel" });
+  engine.repo.db.exec(`CREATE TRIGGER fail_review_receipt BEFORE INSERT ON commands
+    WHEN NEW.operation='review' BEGIN SELECT RAISE(ABORT, 'Synthetic storage failure'); END`);
+  const review = { reason: "Synthetic reason", idempotencyKey: "review-atomic-child" };
+  assert.throws(() => engine.review(original.runId, review), { code: "EXECUTION_STORAGE_UNAVAILABLE" });
+  await setImmediate();
+  assert.deepEqual(diagnostics, ["EXECUTION_STORAGE_UNAVAILABLE"]);
+  assert.equal(engine.repo.db.prepare("SELECT COUNT(*) FROM commands WHERE key=?").pluck().get(review.idempotencyKey), 0);
+  assert.equal(engine.repo.db.prepare("SELECT COUNT(*) FROM audit_events WHERE json_extract(body, '$.action')='review'").pluck().get(), 0);
+  assert.equal(engine.repo.all("runs").length, 1);
+  assert.equal(engine.repo.all("attempts").length, 0);
+});

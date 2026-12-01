@@ -38,12 +38,12 @@ export function sidebarOpened(workflows: { items: unknown[]; hasMore: boolean },
 
 export function registerSidebarResource(
   server: McpServer,
-  readSidebar: () => ReadResourceResult | Promise<ReadResourceResult>,
+  readSidebar: (signal: AbortSignal) => ReadResourceResult | Promise<ReadResourceResult>,
 ) {
   server.registerResource("flowhub-management", SIDEBAR_RESOURCE_URI, {
     title: "FlowHub",
     mimeType,
-  }, readSidebar);
+  }, (_uri, context) => readSidebar(context.mcpReq.signal));
 }
 
 export function renderSidebarResource(origin?: string, issue?: { code: string; message: string }): ReadResourceResult {
