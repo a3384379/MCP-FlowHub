@@ -263,9 +263,9 @@ export async function smokePlugin(bundle, codex) {
     join(home, "config.toml"),
     "[features]\napps = false\nplugins = true\nremote_plugin = false\n",
   );
-  const run = (args) =>
+  const run = (args, environment = env) =>
     exec(runtime, [entry, ...args], {
-      env,
+      env: environment,
       cwd: root,
       timeout: 20000,
       maxBuffer: 1024 * 1024,
@@ -349,6 +349,44 @@ export async function smokePlugin(bundle, codex) {
     }
     assert.ok(endpoint, "Plugin daemon ready");
     assert.equal((await run(["ensure"])).stdout.trim(), `http://127.0.0.1:${endpoint.port}/`);
+    await stage("an occupied implicit port falls back without taking over another workspace", async () => {
+      const alternate = join(root, "second workspace");
+      const environment = { ...env, CODEX_HOME: join(root, "second codex profile") };
+      const endpointPath = join(alternate, "endpoint.json");
+      await mkdir(alternate);
+      await writeFile(join(alternate, "last-listen.json"), JSON.stringify({ port: endpoint.port }));
+      await run(["configure", "--data-dir", alternate], environment);
+      try {
+        await assert.rejects(run(["ensure", "--port", String(endpoint.port)], environment),
+          error => /PORT_IN_USE/.test(error.stderr));
+        const opened = (await run(["ensure"], environment)).stdout.trim();
+        const fallback = JSON.parse(await readFile(endpointPath, "utf8"));
+        assert.notEqual(fallback.port, endpoint.port);
+        assert.notEqual(fallback.instanceId, endpoint.instanceId);
+        assert.equal(opened, `http://127.0.0.1:${fallback.port}/`);
+        const original = await fetch(`http://127.0.0.1:${endpoint.port}/api/v1/health`);
+        assert.equal(original.status, 200);
+        assert.equal((await original.json()).bootId, endpoint.bootId);
+      } finally {
+        const fallback = await readFile(endpointPath, "utf8").then(JSON.parse).catch(() => undefined);
+        if (fallback?.bootId && Number.isInteger(fallback.pid) && fallback.pid > 0 && fallback.pid !== process.pid) {
+          const health = await fetch(`http://127.0.0.1:${fallback.port}/api/v1/health`, {
+            signal: AbortSignal.timeout(3000),
+          }).then(response => response.json()).catch(() => undefined);
+          if (health?.bootId === fallback.bootId) {
+            try { process.kill(fallback.pid, "SIGTERM"); }
+            catch (error) { if (error.code !== "ESRCH") throw error; }
+            let stopped = false;
+            for (let attempt = 0; attempt < 100 && !stopped; attempt++) {
+              try { process.kill(fallback.pid, 0); }
+              catch (error) { if (error.code !== "ESRCH") throw error; stopped = true; }
+              if (!stopped) await sleep(50);
+            }
+            assert.ok(stopped, "The second isolated daemon did not exit");
+          }
+        }
+      }
+    });
     await stage(
       "personal plugin bridge and doctor expose 21 tools",
       async () => {

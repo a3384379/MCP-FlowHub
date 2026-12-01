@@ -6,7 +6,7 @@ import { test, type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import Database from "better-sqlite3";
 import { startDaemon } from "../../apps/daemon/src/index.js";
-import { HubError } from "../../packages/contracts/src/domain.js";
+import { HubError, terminalRunStates, type Workflow } from "../../packages/contracts/src/domain.js";
 
 const inputs = {
   question: "SYNTHETIC order payment state",
@@ -218,27 +218,32 @@ test("a queue handoff read failure preserves the committed cancellation and the 
       const current = engine.status(runId);
       return current.state === "WAITING_AGENT" ? current : undefined;
     });
-    engine.advance({
+    const args = {
       runId, checkpointId: status.checkpoint!.id, checkpointToken: status.checkpoint!.token,
       expectedRevision: status.revision, idempotencyKey: "advance-" + runId,
       submission: { type: "agent_result", payload: {
         queryNeeded: true, orderNo: inputs.orderNo,
         reason: "Synthetic database check", evidenceRefs: [status.artifacts[0]!.id],
       } },
-    });
+    };
+    return { args, receipt: engine.advance(args) };
   };
   let cancellation;
   let cancellationArgs;
   try {
     await advance(first.runId);
     await until(() => reachedPreparation ? true : undefined);
-    await advance(second.runId);
+    const advanced = await advance(second.runId);
     const queued = await until(() => {
       const status = engine.status(second.runId);
       return status.events.some(event => event.type === "DATABASE_QUEUED") ? status : undefined;
     });
     assert.equal(queued.state, "QUEUED");
     assert.equal(queued.currentNode, "db");
+    assert.deepEqual(engine.advance(advanced.args), advanced.receipt);
+    await setImmediate();
+    assert.equal(engine.status(second.runId).revision, queued.revision);
+    assert.deepEqual(engine.status(second.runId).events, queued.events);
     const read = engine.repo.get.bind(engine.repo);
     let injected = false;
     engine.repo.get = (table, recordId) => {
@@ -256,6 +261,7 @@ test("a queue handoff read failure preserves the committed cancellation and the 
     assert.equal(injected, true);
     assert.equal(cancellation.state, "CANCELLED");
     assert.equal(cancellation.inFlight, false);
+    assert.equal(engine.status(first.runId).steps.db, "CANCELLED");
     assert.deepEqual(diagnostics, ["EXECUTION_STORAGE_UNAVAILABLE"]);
     assert.equal(engine.status(second.runId).state, "QUEUED");
     assert.equal(engine.repo.attemptsForRun(second.runId).length, 1);
@@ -349,6 +355,81 @@ test("clean shutdown commits an in-flight result and resumes at the next node wi
   assert.equal(recovered.steps.log, "SUCCEEDED");
   assert.equal(restarted.engine.repo.attemptsForRun(runId).length, 1);
   assert.equal(recovered.artifacts.length, 1);
+});
+
+test("shutdown during tool preparation resumes without consuming the node budget twice", async t => {
+  const { daemon, start } = await fixture(t);
+  const { engine } = daemon;
+  const workflow = structuredClone(engine.repo.get("workflows", "incident-staging").draft) as Workflow;
+  workflow.workflowId = "shutdown-preparing";
+  workflow.mode = "auto";
+  workflow.nodes = workflow.nodes.filter(node => ["input", "log", "end"].includes(node.id));
+  workflow.nodes.find(node => node.id === "end")!.config.resultRef = {
+    ref: { source: "node", nodeId: "log", pointer: "" },
+  };
+  workflow.edges = [
+    { source: "input", target: "log", port: "next" },
+    { source: "log", target: "end", port: "next" },
+  ];
+  workflow.budgets.maxNodeExecutions = 3;
+  engine.saveDraft(workflow, undefined, {});
+  engine.publish(workflow.workflowId);
+
+  const call = engine.connectors.call.bind(engine.connectors);
+  let signalPreparing!: () => void;
+  let release!: () => void;
+  const preparing = new Promise<void>(resolve => { signalPreparing = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  engine.connectors.call = async (...args) => {
+    signalPreparing();
+    await gate;
+    return call(...args);
+  };
+  const { runId } = engine.start({ ...request("shutdown-before-dispatch"), workflowId: workflow.workflowId, mode: workflow.mode });
+  try {
+    await preparing;
+    const stored = engine.repo.get("runs", runId);
+    assert.equal(stored.nodeExecutions, 2);
+    assert.equal(engine.repo.events(runId).at(-1)?.type, "TOOL_PREPARING");
+    assert.deepEqual(engine.repo.attemptsForRun(runId), []);
+    // Keep the preparation state in the format written by older daemons.
+    delete stored.preparingNode;
+    engine.repo.put("runs", runId, stored);
+    const closing = daemon.close();
+    release();
+    await closing;
+  } finally {
+    release();
+  }
+
+  const restarted = await start();
+  const recovered = await until(() => {
+    const stored = restarted.engine.repo.get("runs", runId);
+    return terminalRunStates.has(stored.state) ? stored : undefined;
+  });
+  assert.equal(recovered.state, "SUCCEEDED");
+  assert.equal(recovered.nodeExecutions, 3);
+  assert.deepEqual(restarted.engine.repo.attemptsForRun(runId).map(attempt => attempt.state), ["SUCCEEDED"]);
+});
+
+test("cancelling a host wait settles its active step and preserves the command receipt", async t => {
+  const { daemon } = await fixture(t);
+  const { engine } = daemon;
+  const { runId } = engine.start(request("cancel-host-wait"));
+  const waiting = await until(() => {
+    const current = engine.status(runId);
+    return current.checkpoint ? current : undefined;
+  });
+  const args = { runId, expectedRevision: waiting.revision, idempotencyKey: "cancel-active-step", reason: "Synthetic cancellation" };
+  const receipt = engine.cancel(args);
+  const status = engine.status(runId);
+  assert.equal(receipt.state, "CANCELLED");
+  assert.equal(receipt.inFlight, false);
+  assert.equal(status.steps[waiting.currentNode], "CANCELLED");
+  assert.equal(status.steps.log, "SUCCEEDED");
+  assert.equal(status.checkpoint, undefined);
+  assert.deepEqual(engine.cancel(args), receipt);
+  assert.equal(engine.status(runId).revision, receipt.revision);
 });
 
 test("expired, abandoned checkpoints cannot exhaust the active-run budget", async t => {

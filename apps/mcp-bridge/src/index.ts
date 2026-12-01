@@ -8,7 +8,7 @@ import {
   type CallToolResult,
   type Tool,
 } from "@modelcontextprotocol/client";
-import { serveStdio } from "@modelcontextprotocol/server/stdio";
+import { serveStdio, StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { setTimeout as delay } from "node:timers/promises";
 import { createHubServer } from "../../../packages/mcp-server/src/index.js";
 import {
@@ -31,7 +31,7 @@ export type SidebarLifecycle = {
 };
 
 const unavailable = "DAEMON_UNAVAILABLE: run flowhub serve first, using the same --data-dir.";
-const incompatible = "DAEMON_MCP_INCOMPATIBLE: the daemon does not expose the personal Codex tools and sidebar.";
+const incompatible = "DAEMON_MCP_INCOMPATIBLE: the daemon does not expose the advertised bridge capabilities.";
 const diagnostics = {
   DAEMON_UNAVAILABLE: "Check that the configured FlowHub service is running.",
   DAEMON_ALREADY_RUNNING: "Another FlowHub service owns the data directory.",
@@ -40,7 +40,7 @@ const diagnostics = {
   DAEMON_VERSION_MISMATCH: "The active FlowHub service belongs to a different build. Stop it before opening this plugin.",
   DAEMON_STARTUP_TIMEOUT: "FlowHub did not become ready. Check the service with flowhub-plugin status.",
   DAEMON_ENDPOINT_CHANGED: "The configured endpoint changed during connection. Check the service and retry.",
-  DAEMON_MCP_INCOMPATIBLE: "The daemon does not expose the personal Codex tools and sidebar. Check the installed version.",
+  DAEMON_MCP_INCOMPATIBLE: "The daemon does not expose the advertised bridge capabilities. Check the installed version and identity.",
   PORT_IN_USE: "The service port is occupied. Check the configured FlowHub instance.",
   TOKEN_FILE_INVALID: "FlowHub could not read its generated local execution token.",
   MIGRATION_MISMATCH: "The database schema is incompatible with this FlowHub build.",
@@ -153,15 +153,11 @@ async function connect(
       { timeout: 5000, signal },
     );
     const { tools } = await client.listTools(undefined, { timeout: 5000, signal });
-    if (expected && (!TOOL_NAMES.every(name => tools.some(tool => tool.name === name)) || !hasSidebar(tools)))
-      throw new Error(incompatible);
     return { client, tools, origin: target.origin, generation: expected?.generation, inFlight: 0, retired: false };
   } catch (error) {
     await client.close().catch(() => {});
     if (expected && endpointWasChanged) throw new Error("DAEMON_ENDPOINT_CHANGED: the daemon restarted during connection.");
-    if (expected) throw error;
-    // A non-launching bridge must authenticate before presenting its tool set.
-    throw new Error(unavailable);
+    throw error;
   }
 }
 
@@ -172,7 +168,13 @@ export async function startBridge(
   const requestSidebar = codexSidebar && !tokenFile;
   const personal = requestSidebar ? lifecycle : undefined;
   const shutdown = new AbortController();
-  const eager = personal ? undefined : await connect(dataDir, tokenFile, requestSidebar, shutdown.signal);
+  // A non-launching bridge authenticates before registering its catalog.
+  const eager = personal ? undefined : await connect(dataDir, tokenFile, requestSidebar, shutdown.signal)
+    .catch(() => { throw new Error(unavailable); });
+  const advertised: readonly ToolName[] = eager
+    ? TOOL_NAMES.filter(name => eager.tools.some(tool => tool.name === name))
+    : TOOL_NAMES;
+  const sidebarAvailable = requestSidebar && Boolean(personal || (eager && hasSidebar(eager.tools)));
   const connections = new Set<Upstream>(eager ? [eager] : []);
   let upstream = eager;
   let refreshing: Promise<Upstream> | undefined;
@@ -191,7 +193,7 @@ export async function startBridge(
 
   async function ready(signal: AbortSignal) {
     signal.throwIfAborted();
-    if (!personal) return eager!;
+    if (!personal && upstream) return upstream;
     while (!refreshing && upstream) {
       const current = upstream;
       const identity = await readLiveDaemonIdentity(dataDir);
@@ -203,12 +205,15 @@ export async function startBridge(
       retire(current);
     }
     return refreshing ??= (async () => {
-      const expected = await personal.prepareDaemon(shutdown.signal);
+      const expected = personal ? await personal.prepareDaemon(shutdown.signal) : undefined;
       shutdown.signal.throwIfAborted();
-      const next = await connect(dataDir, undefined, true, shutdown.signal, expected);
-      if (shutdown.signal.aborted) {
+      const next = await connect(dataDir, tokenFile, sidebarAvailable, shutdown.signal, expected);
+      const compatible = advertised.every(name => next.tools.some(tool => tool.name === name)) &&
+        (!sidebarAvailable || hasSidebar(next.tools));
+      if (shutdown.signal.aborted || !compatible) {
         await closeConnection(next);
         shutdown.signal.throwIfAborted();
+        throw new Error(incompatible);
       }
       connections.add(next);
       upstream = next;
@@ -229,7 +234,7 @@ export async function startBridge(
     try {
       return await call(target, signal);
     } catch (error) {
-      if (personal && !signal.aborted && target === upstream) {
+      if (!signal.aborted && target === upstream) {
         upstream = undefined;
         retire(target);
       }
@@ -240,10 +245,7 @@ export async function startBridge(
     }
   }
 
-  const advertised: readonly ToolName[] = eager
-    ? TOOL_NAMES.filter(name => eager.tools.some(tool => tool.name === name))
-    : TOOL_NAMES;
-  const sidebarAvailable = requestSidebar && (personal || (eager && hasSidebar(eager.tools)));
+  const transport = new StdioServerTransport();
   const handle = serveStdio(
     () =>
       createHubServer(async (name, args, requestSignal) => {
@@ -291,16 +293,20 @@ export async function startBridge(
       } : {}),
     {
       legacy: "serve",
+      transport,
       onerror: () =>
         process.stderr.write("MCP_PROTOCOL_ERROR: invalid STDIO exchange.\n"),
     },
   );
-  const stdinEnd = () => { void close(); };
   const close = () => closing ??= (async () => {
     shutdown.abort(new Error(unavailable));
-    process.stdin.removeListener("end", stdinEnd);
     await Promise.all([handle.close(), ...Array.from(connections, closeConnection)]);
   })();
-  process.stdin.once("end", stdinEnd);
+  // SDK wire closure also covers a broken output pipe or abandoned input stream.
+  const closeSdkSession = transport.onclose;
+  transport.onclose = () => {
+    closeSdkSession?.();
+    void close();
+  };
   return { close };
 }

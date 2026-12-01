@@ -107,7 +107,12 @@ export class Engine {
     }
   }
   private executionCommand(owner: string, operation: string, args: Arguments, command: () => Json) {
-    return this.writeExecution(() => this.repo.command(owner, operation, String(args.idempotencyKey), args, command));
+    let isNew = false;
+    const response = this.writeExecution(() => this.repo.command(owner, operation, String(args.idempotencyKey), args, () => {
+      isNew = true;
+      return command();
+    }));
+    return { response, isNew };
   }
   async seed() {
     if (this.repo.get("settings", "seeded")) return;
@@ -605,8 +610,8 @@ export class Engine {
     }
   }
   start(args: Arguments, owner = "execution") {
-    const response = this.acceptRun(args, owner);
-    this.schedule(response.runId);
+    const { response, isNew } = this.acceptRun(args, owner);
+    if (isNew) this.schedule(response.runId);
     return response;
   }
   private acceptRun(args: Arguments, owner: string, retryOfRunId?: string) {
@@ -942,7 +947,7 @@ export class Engine {
     const run = this.owned(String(args.runId), owner);
     ensure(this.allowed(run.workflowId, owner), "WORKFLOW_NOT_AVAILABLE", "Run unavailable.", 404);
     const expired = run.checkpoint?.id === args.checkpointId && this.expireCheckpoint(run);
-    const response = this.executionCommand(
+    const { response, isNew } = this.executionCommand(
       owner,
       "advance",
       args,
@@ -1106,12 +1111,14 @@ export class Engine {
       );
       return { runId: response.runId, state: response.state, acceptedRevision: response.acceptedRevision, claimId: activeClaimId };
     }
-    this.clearCheckpointTimer(response.runId, String(args.checkpointId));
-    if (!response.state) this.schedule(response.runId);
+    if (isNew) {
+      this.clearCheckpointTimer(response.runId, String(args.checkpointId));
+      if (!response.state) this.schedule(response.runId);
+    }
     return response;
   }
   cancel(args: Arguments, owner = "execution") {
-    const response = this.executionCommand(
+    const { response, isNew } = this.executionCommand(
       owner,
       "cancel",
       args,
@@ -1129,6 +1136,8 @@ export class Engine {
         }
         if (!terminal.has(r.state)) {
           r.state = r.dispatch ? "CANCEL_REQUESTED" : "CANCELLED";
+          if (r.state === "CANCELLED" && r.steps?.[r.current]) r.steps[r.current] = "CANCELLED";
+          delete r.preparingNode;
           delete r.checkpoint;
           r.revision++;
           r.updatedAt = now();
@@ -1146,9 +1155,10 @@ export class Engine {
         };
       },
     );
-    if (terminal.has(response.state)) this.clearCheckpointTimer(response.runId);
-    if (response.state === "CANCELLED")
-      this.releaseDatabase(String(args.runId));
+    if (isNew) {
+      if (terminal.has(response.state)) this.clearCheckpointTimer(response.runId);
+      if (response.state === "CANCELLED") this.releaseDatabase(response.runId);
+    }
     return response;
   }
   resume(runId: string) {
@@ -1185,10 +1195,11 @@ export class Engine {
       "Review reason required.",
     );
     const args = { runId, reason: request.reason, idempotencyKey: request.idempotencyKey };
-    const response = this.executionCommand(r.owner, "review", args, () => {
+    let childCreated = false;
+    const { response } = this.executionCommand(r.owner, "review", args, () => {
       // Older daemons journaled review children as starts. Adopt a matching
       // child receipt without creating another run or audit record.
-      const accepted = this.acceptRun({
+      const { response: accepted, isNew } = this.acceptRun({
         workflowId: r.workflowId,
         version: r.version,
         mode: r.snapshot.workflow.mode,
@@ -1197,9 +1208,10 @@ export class Engine {
       }, r.owner, r.id);
       ensure(this.repo.get("runs", accepted.runId)?.retryOfRunId === r.id,
         "IDEMPOTENCY_CONFLICT", "Key already used to start another run.", 409);
+      childCreated = isNew;
       return accepted;
     });
-    this.schedule(response.runId);
+    if (childCreated) this.schedule(response.runId);
     return response;
   }
   artifactContent(runId: string, artifactId: string, owner: string) {
@@ -1689,16 +1701,20 @@ export class Engine {
           "Client execution permission revoked.",
         );
         this.bindingsReady(r.snapshot);
+        // A restart can repeat preparation for a node that already consumed an execution slot.
+        const continuingPreparation = n?.type === "mcp_tool" && !r.dispatch &&
+          (r.preparingNode === n.id || (r.state === "RUNNING" && r.steps[n.id] === "RUNNING"));
         ensure(
-          r.nodeExecutions < w.budgets.maxNodeExecutions &&
+          (continuingPreparation || r.nodeExecutions < w.budgets.maxNodeExecutions) &&
             r.activeMs < w.budgets.maxRunSeconds * 1000,
           "BUDGET_EXCEEDED",
           "Run active budget exceeded.",
         );
         ensure(n, "GRAPH_INVALID", "No executable next node.");
+        if (continuingPreparation) r.preparingNode = n.id;
         if (!this.acquireDatabase(r, n)) return;
         r.state = "RUNNING";
-        r.nodeExecutions++;
+        if (!continuingPreparation) r.nodeExecutions++;
         if (n.type === "agent_task") {
           phase = "prepare_handoff";
           ensure(
@@ -1794,6 +1810,7 @@ export class Engine {
             inputHash: hash(args),
             createdAt: now(),
           };
+          r.preparingNode = n.id;
           r.steps[n.id] = "RUNNING";
           this.repo.tx(() => {
             if (w.schemaVersion === "flowhub.workflow/v2") this.repo.event(r.id, "TOOL_LIMIT_ENFORCEMENT", {
@@ -1843,6 +1860,7 @@ export class Engine {
                   "Resolved arguments changed before tool dispatch.",
                 );
                 current.toolCalls++;
+                delete current.preparingNode;
                 current.dispatch = attempt.id;
                 this.repo.insert("attempts", attempt.id, attempt);
                 this.save(current, "TOOL_DISPATCH", n.id, { attempt: attempt.attempt });
@@ -1852,7 +1870,9 @@ export class Engine {
             );
           } catch (error) {
             if (error instanceof Database.SqliteError || error instanceof HubError) throw error;
-            throw new HubError("OUTCOME_UNKNOWN", "Downstream result could not be established.");
+            throw r.dispatch
+              ? new HubError("OUTCOME_UNKNOWN", "Downstream result could not be established.")
+              : new HubError("CONNECTION_FAILED", "Could not prepare the downstream MCP call.", 502);
           }
           if (this.executionFault) return;
           phase = "record_result";
@@ -1998,6 +2018,7 @@ export class Engine {
   }
   private recordFailure(r: Json, e: HubError, phase: string): number | undefined {
     r.errorCode = e.code;
+    delete r.preparingNode;
     if (e.details?.dispatched === false && r.dispatch) {
       const attempt = this.repo.get("attempts", r.dispatch);
       if (attempt)

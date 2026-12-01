@@ -59,6 +59,7 @@ async function ensurePluginDaemon(cli, dataDir, build, port, signal) {
   const running = await readyDaemon(dataDir, 400, signal);
   if (running) return checkVersion(running);
 
+  const explicitPort = port !== undefined;
   if (port === undefined) {
     // A crash leaves the current endpoint. A clean shutdown leaves only a port hint.
     for (const name of ["endpoint.json", "last-listen.json"]) {
@@ -70,12 +71,13 @@ async function ensurePluginDaemon(cli, dataDir, build, port, signal) {
     }
   }
   // The launcher owns startup. The MCP bridge that follows still only forwards.
-  const args = ["serve", "--data-dir", dataDir];
-  if (port !== undefined) args.push("--port", port);
   let startupError;
+  let retriedAfterUnlock = false;
   const deadline = performance.now() + 20000;
-  for (let attempt = 0; attempt < 2 && performance.now() < deadline; attempt++) {
+  while (performance.now() < deadline) {
     signal?.throwIfAborted();
+    const args = ["serve", "--data-dir", dataDir];
+    if (port !== undefined) args.push("--port", port);
     const child = fork(cli, args, {
       detached: true,
       execArgv: [],
@@ -95,11 +97,19 @@ async function ensurePluginDaemon(cli, dataDir, build, port, signal) {
         const ready = await readyDaemon(dataDir, 400, signal);
         if (ready) return checkVersion(ready);
         startupError = outcome.error;
+        // An implicit preference may become occupied while this workspace is stopped.
+        if (startupError?.startsWith("PORT_IN_USE:") && !explicitPort && port !== "0") {
+          port = "0";
+          break;
+        }
         if (startupError && !startupError.startsWith("DAEMON_ALREADY_RUNNING:"))
           throw new Error(startupError);
         // A contender may have lost to a daemon that was already shutting down.
-        if (startupError && attempt === 0 &&
-            !await lstat(join(dataDir, "daemon.lock")).then(() => true, error => error.code !== "ENOENT")) break;
+        if (startupError && !retriedAfterUnlock &&
+            !await lstat(join(dataDir, "daemon.lock")).then(() => true, error => error.code !== "ENOENT")) {
+          retriedAfterUnlock = true;
+          break;
+        }
         await delay(100, undefined, { signal });
       } while (performance.now() < deadline);
     } finally {

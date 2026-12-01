@@ -56,6 +56,8 @@ test("fullscreen Codex resource uses MCP under a network and frame blocking poli
     let managementAddress: string | undefined;
     let loseToolResponse: string | undefined;
     const calls: { name: string; arguments: Record<string, unknown> }[] = [];
+    const generatedSuiteIds: (string | undefined)[] = [];
+    const startedTestRunIds: (string | undefined)[] = [];
     const pageErrors: string[] = [];
     const browserNetwork: string[] = [];
     page.on("pageerror", error => pageErrors.push(error.message));
@@ -65,6 +67,10 @@ test("fullscreen Codex resource uses MCP under a network and frame blocking poli
       if (workspaceOffline && params.name === entry.name)
         return failure("DAEMON_UNAVAILABLE", "Synthetic offline workspace.");
       const response = await client.callTool(params);
+      if (params.name === "workflow_test_generate" && !response.isError)
+        generatedSuiteIds.push((response.structuredContent as { suiteId?: string } | undefined)?.suiteId);
+      if (params.name === "workflow_test_run" && !response.isError)
+        startedTestRunIds.push((response.structuredContent as { testRunId?: string } | undefined)?.testRunId);
       if (params.name === loseToolResponse) {
         loseToolResponse = undefined;
         return {
@@ -192,10 +198,50 @@ addEventListener("message", async event => {
     await expect(sidebar.getByRole("link", { name: /打开完整管理页/ })).toHaveAttribute("href", managementAddress);
     await expect(sidebar.getByRole("heading", { name: "侧栏隔离工作流 <草稿>" })).toBeVisible();
     expect(generated()).toHaveLength(generationRequests);
+    const interruptedSuiteId = generatedSuiteIds.at(-1);
+    expect(interruptedSuiteId).toEqual(expect.any(String));
+    await sidebar.getByRole("button", { name: /生产问题排查/ }).click();
+    await expect(sidebar.getByRole("heading", { name: /生产问题排查/ })).toBeVisible();
+    await sidebar.getByRole("button", { name: /侧栏隔离工作流/ }).click();
+    await expect(sidebar.getByRole("heading", { name: "侧栏隔离工作流 <草稿>" })).toBeVisible();
     await sidebar.getByRole("button", { name: "生成用例" }).click();
     await expect(sidebar.getByText(/已生成 \d+ 个用例/)).toBeVisible();
     expect(generated()).toHaveLength(generationRequests + 1);
     expect(generated().at(-1)?.arguments).toEqual(interrupted);
+    expect(generatedSuiteIds.at(-1)).toBe(interruptedSuiteId);
+
+    const toolCalls = (name: string) => calls.filter(call => call.name === name);
+    loseToolResponse = "workflow_test_run";
+    await sidebar.getByRole("button", { name: "运行 Mock 自测" }).click();
+    await expect(sidebar.getByRole("button", { name: "重试连接" })).toBeVisible();
+    const interruptedRun = toolCalls("workflow_test_run").at(-1)!.arguments;
+    const interruptedRunId = startedTestRunIds.at(-1);
+    expect(interruptedRunId).toEqual(expect.any(String));
+    const runCountBeforeRetry = toolCalls("workflow_test_run").length;
+    await sidebar.getByRole("button", { name: "重试连接" }).click();
+    await expect(sidebar.getByRole("link", { name: /打开完整管理页/ })).toBeVisible();
+    await sidebar.getByRole("button", { name: /生产问题排查/ }).click();
+    await expect(sidebar.getByRole("heading", { name: /生产问题排查/ })).toBeVisible();
+    await sidebar.getByRole("button", { name: /侧栏隔离工作流/ }).click();
+    await expect(sidebar.getByRole("heading", { name: "侧栏隔离工作流 <草稿>" })).toBeVisible();
+    expect(toolCalls("workflow_test_run")).toHaveLength(runCountBeforeRetry);
+
+    loseToolResponse = "workflow_test_status";
+    await sidebar.getByRole("button", { name: "运行 Mock 自测" }).click();
+    await expect(sidebar.getByRole("button", { name: "重试连接" })).toBeVisible();
+    const runRequests = toolCalls("workflow_test_run").length;
+    expect(runRequests).toBe(runCountBeforeRetry + 1);
+    expect(toolCalls("workflow_test_run").at(-1)?.arguments).toEqual(interruptedRun);
+    expect(startedTestRunIds.at(-1)).toBe(interruptedRunId);
+    const readRequests = toolCalls("workflow_test_status");
+    const { testRunId } = readRequests.at(-1)!.arguments;
+    expect(testRunId).toBe(interruptedRunId);
+    await sidebar.getByRole("button", { name: "重试连接" }).click();
+    await expect(sidebar.getByText(/Mock 自测通过/)).toBeVisible({ timeout: 3000 });
+    expect(toolCalls("workflow_test_run")).toHaveLength(runRequests);
+    const resumedReads = toolCalls("workflow_test_status").slice(readRequests.length);
+    expect(resumedReads.length).toBeGreaterThan(0);
+    expect(resumedReads.every(call => call.arguments.testRunId === testRunId)).toBe(true);
     expect(pageErrors).toEqual([]);
   } finally {
     await client.close();

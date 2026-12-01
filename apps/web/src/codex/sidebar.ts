@@ -318,9 +318,10 @@ const testSummary = element("test-summary");
 const issues = element("issues");
 const cases = element("cases");
 type Selection = {
-  id: string; revision: number; suite?: Suite; testRunId?: string;
+  id: string; revision: number; busy: boolean; suite?: Suite; testRunId?: string;
   generateKey?: string; runKey?: string;
 };
+const selections = new Map<string, Selection>();
 let selection: Selection | undefined;
 let selectionRequest = 0;
 function operationKey() {
@@ -338,7 +339,7 @@ async function selectWorkflow(id: string) {
   draftMessage.textContent = "正在读取草稿…";
   try {
     const data = await call<Draft>("workflow_draft_get", { workflowId: id });
-    if (request !== selectionRequest) return;
+    if (request !== selectionRequest) return false;
     const draft = data.draft;
     element("draft-name").textContent = draft.name;
     element("draft-revision").textContent = "草稿 r" + data.revision;
@@ -348,37 +349,47 @@ async function selectWorkflow(id: string) {
       draft.edges.filter(edge => edge.source === node.id).map(edge =>
         " → " + (draft.nodes.find(target => target.id === edge.target)?.title ?? edge.target)).join(""),
     )));
-    if (previous?.revision !== data.revision) {
-      selection = { id, revision: data.revision };
-      issues.replaceChildren(...data.issues.map(formatIssue));
+    const saved = selections.get(id);
+    selection = saved?.revision === data.revision ? saved : { id, revision: data.revision, busy: false };
+    selections.set(id, selection);
+    if (previous !== selection) {
+      issues.replaceChildren(...(selection.suite?.gaps ?? data.issues).map(formatIssue));
       cases.replaceChildren();
-      testSummary.textContent = "";
-      refreshTest.hidden = true;
-      setTestBusy(false);
+      testSummary.textContent = selection.suite ? suiteSummary(selection.suite) : "";
+      refreshTest.hidden = !selection.testRunId;
+      updateTestButtons();
     }
     draftMessage.textContent = "";
     draftBody.hidden = false;
+    return true;
   } catch (error) {
     if (request === selectionRequest) draftMessage.textContent = message(error);
+    return false;
   }
 }
 function formatIssue(issue: Issue | string) {
   return row(typeof issue === "string" ? issue : [issue.nodeId, issue.code, issue.message].filter(Boolean).join(" · "));
 }
-function setTestBusy(busy: boolean) {
+function suiteSummary(suite: Suite) {
+  return `已生成 ${suite.caseCount} 个用例，${suite.gaps.length} 项覆盖缺口。`;
+}
+function updateTestButtons() {
+  const busy = selection?.busy === true;
   validateButton.disabled = generateButton.disabled = refreshTest.disabled = busy;
   runButton.disabled = busy || !selection?.suite;
 }
 async function action(work: (current: Selection) => Promise<void>) {
   const current = selection;
-  if (!current) return;
-  setTestBusy(true);
+  if (!current || current.busy) return;
+  current.busy = true;
+  updateTestButtons();
   try {
     await work(current);
   } catch (error) {
     if (selection === current) testSummary.textContent = message(error);
   } finally {
-    if (selection === current) setTestBusy(false);
+    current.busy = false;
+    if (selection === current) updateTestButtons();
   }
 }
 validateButton.addEventListener("click", () => void action(async current => {
@@ -397,11 +408,11 @@ generateButton.addEventListener("click", () => void action(async current => {
     idempotencyKey: current.generateKey ??= operationKey(),
   });
   current.generateKey = undefined;
-  if (selection !== current) return;
   current.suite = suite;
   current.testRunId = current.runKey = undefined;
+  if (selection !== current) return;
   refreshTest.hidden = true;
-  testSummary.textContent = `已生成 ${suite.caseCount} 个用例，${suite.gaps.length} 项覆盖缺口。`;
+  testSummary.textContent = suiteSummary(suite);
   cases.replaceChildren();
   issues.replaceChildren(...suite.gaps.map(formatIssue));
 }));
@@ -511,7 +522,9 @@ async function connect() {
         }
       }, 2500);
     } else if (await reloadWorkflows()) {
-      if (activeTab === "workflows" && selectedId && !selection) await selectWorkflow(selectedId);
+      if (activeTab === "workflows" && selectedId && await selectWorkflow(selectedId)) {
+        if (selection?.testRunId && !selection.runKey && !selection.generateKey) await action(readTest);
+      }
       if (activeTab === "capabilities" && capabilityLoadFailed) await searchCapabilities();
     }
   } catch (error) {

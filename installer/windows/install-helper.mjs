@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify, parseArgs } from "node:util";
-import { appendFile, copyFile, lstat, mkdir, readFile, readdir, rename, rmdir, unlink, writeFile } from "node:fs/promises";
+import { appendFile, copyFile, lstat, mkdir, readFile, readdir, realpath, rename, rmdir, unlink, writeFile } from "node:fs/promises";
 import { constants, createReadStream } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { dirname, isAbsolute, join, parse, relative, resolve, sep, win32 } from "node:path";
@@ -18,7 +18,8 @@ export function execWithoutInput(executable, args, options) {
 }
 const product = "MCP-FlowHub";
 const markerName = ".flowhub-install.json";
-const ownedRootFiles = ["flowhub.cmd", "installer-helper.mjs", "NSIS-COPYING.txt", "NSIS-NOTICE.txt"];
+const ownedRootFiles = ["flowhub.cmd", "NSIS-COPYING.txt", "NSIS-NOTICE.txt"];
+const uninstallerRuntime = "runtime/node.exe";
 const autostartPayload = "scripts/windows-autostart.mjs";
 const windowsProcessBirth = /^win32:[1-9]\d{0,18}$/;
 const isPid = pid => Number.isInteger(pid) && pid > 0 && pid <= 0x7fffffff;
@@ -36,16 +37,18 @@ async function diagnostic(event, detail = {}) {
   // Only explicit phase/status fields, never process command lines or inventory.
   await appendFile(`${path}.node.log`, JSON.stringify({ at: new Date().toISOString(), event, ...detail }) + "\n").catch(() => {});
 }
+function safeWindowsPart(part) {
+  return part.length > 0 && !/[\\/:<>"|?*\x00-\x1f]|[ .]$/.test(part) &&
+    !/^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])(?: *\.|$)/i.test(part);
+}
 function safeRelative(path) {
-  return typeof path === "string" && path.length > 0 &&
-    path.split("/").every((part) => part && part !== "." && part !== ".." && !/[\\:<>"|?*\x00-\x1f]/.test(part) && !/[ .]$/.test(part));
+  return typeof path === "string" && path.split("/").every(safeWindowsPart);
 }
 
 export function validateWindowsPaths(installDir, dataDir) {
   for (const path of [installDir, dataDir]) {
-    if (typeof path !== "string" || !/^[a-z]:\\/i.test(path) || path === win32.parse(path).root ||
-      path.split("\\").slice(1).some((part) => !part || part === "." || part === ".." || /[ .]$|[<>:"|?*\x00-\x1f]/.test(part)))
-      fail("INSTALL_PATH_UNSAFE", "Choose a local drive directory below the drive root, without junctions or reserved path characters.");
+    if (typeof path !== "string" || !/^[a-z]:\\/i.test(path) || !path.slice(3).split("\\").every(safeWindowsPart))
+      fail("INSTALL_PATH_UNSAFE", "Choose a local drive directory below the drive root, without junctions, reserved names or reserved characters.");
   }
   const a = win32.resolve(installDir).toLowerCase();
   const b = win32.resolve(dataDir).toLowerCase();
@@ -68,6 +71,11 @@ async function noLinks(path) {
     if (info.isSymbolicLink()) fail("INSTALL_PATH_UNSAFE", "Junctions and symbolic links are not supported in managed program paths.");
   }
   return info;
+}
+async function sameProgramFile(root, name, target) {
+  const original = join(root, name);
+  if (!(await noLinks(original))?.isFile()) return false;
+  return await retryFileOperation(() => realpath(original)) === await retryFileOperation(() => realpath(target));
 }
 async function stateAt(installDir) {
   const path = join(installDir, markerName);
@@ -326,14 +334,22 @@ async function installFile(source, target, moveFile) {
     if (temporary) await removeTemporary(temporary);
   }
 }
-async function removeOwnedFile(root, name) {
+async function ownedFile(root, name) {
   if (!safeRelative(name)) fail("INSTALL_OWNER_INVALID", "Unsafe managed file path.");
-  const path = join(root, ...name.split("/"));
-  await noLinks(path);
-  const info = await stat(path);
-  if (!info) return;
-  if (!info.isFile()) fail("INSTALL_OWNER_INVALID", "A managed file has been replaced by a directory; it was preserved.");
-  await unlink(path);
+  const path = join(root, name);
+  const info = await noLinks(path);
+  if (info && !info.isFile()) fail("INSTALL_OWNER_INVALID", "A managed file is no longer a regular file; it was preserved.");
+  return info ? path : null;
+}
+async function removeOwnedFile(root, name) {
+  try {
+    const path = await ownedFile(root, name);
+    if (path) await retryFileOperation(() => unlink(path));
+  } catch (error) {
+    if (error.code === "ENOENT") return;
+    error.managedFile = name;
+    throw error;
+  }
 }
 async function pruneEmptyDirectories(root, names) {
   const dirs = new Set([root]);
@@ -361,8 +377,10 @@ export async function installApplication(options) {
   const emptyDirectories = await checkPayloadFiles(payloadDir, payloadFiles, progress);
   const appDir = join(installDir, "app");
   const oldFiles = new Set(previous?.payloadFiles ?? []);
+  const oldAliases = new Map([...oldFiles].map(name => [name.toLowerCase(), name]));
   const newFiles = [...payloadFiles].sort();
   const newFileSet = new Set(newFiles);
+  const newAliases = new Map(newFiles.map(name => [name.toLowerCase(), name]));
   const obsolete = [...oldFiles].filter(name => !newFileSet.has(name));
   const sameVolume = process.platform !== "win32" ||
     parse(resolve(payloadDir)).root.toLowerCase() === parse(resolve(appDir)).root.toLowerCase();
@@ -381,8 +399,11 @@ export async function installApplication(options) {
       const current = await stat(path);
       if (current?.isSymbolicLink())
         fail("INSTALL_PATH_UNSAFE", "Junctions and symbolic links are not supported in managed program paths.");
-      if (current && (!oldFiles.has(name) || !current.isFile()))
-        fail("INSTALL_FILE_COLLISION", "An extra file conflicts with this release. Preserve it outside the program directory and retry.");
+      if (current && (!oldFiles.has(name) || !current.isFile())) {
+        const alias = oldAliases.get(name.toLowerCase());
+        if (!current.isFile() || !alias || !await sameProgramFile(appDir, alias, path))
+          fail("INSTALL_FILE_COLLISION", "An extra file conflicts with this release. Preserve it outside the program directory and retry.");
+      }
       checked += 1;
       await progress?.("Checking program file destinations", checked, newFiles.length);
     }
@@ -395,6 +416,7 @@ export async function installApplication(options) {
   await atomicWrite(join(installDir, markerName), JSON.stringify(state, null, 2));
   let movedTree = false;
   await progress?.("Writing program files", 0, newFiles.length);
+  await recheckDaemonLock(dataDir, lock, lockProcesses);
   if (canMoveTree) {
     await noLinks(appDir);
     if (await stat(appDir)) fail("INSTALL_FILE_COLLISION", "The program destination appeared during installation.");
@@ -414,7 +436,7 @@ export async function installApplication(options) {
         try {
           await installFile(join(payloadDir, ...parts), join(appDir, ...parts), consumePayload && sameVolume && !canMoveTree);
         } catch (error) {
-          error.managedFile = name;
+          error.managedFile = `app/${name}`;
           throw error;
         }
       }));
@@ -427,7 +449,10 @@ export async function installApplication(options) {
   await progress?.("Removing obsolete program files", 0, obsolete.length);
   let removed = 0;
   for (const name of obsolete) {
-    await removeOwnedFile(appDir, name);
+    // The old spelling may now open the newly installed file on a
+    // case-insensitive volume, including when that old file was missing.
+    const alias = newAliases.get(name.toLowerCase());
+    if (!alias || !await sameProgramFile(appDir, name, join(appDir, alias))) await removeOwnedFile(installDir, `app/${name}`);
     removed += 1;
     await progress?.("Removing obsolete program files", removed, obsolete.length);
   }
@@ -441,32 +466,30 @@ export async function installApplication(options) {
 
 export async function uninstallApplication(options) {
   const { state, lock, lockProcesses } = await inspectInstallation({ ...options, requireInstalled: true });
-  const appDir = join(options.installDir, "app");
+  const { installDir, dataDir } = options;
+  const appDir = join(installDir, "app");
   const hasAutostart = state.payloadFiles.includes(autostartPayload);
-  const rootFiles = hasAutostart ? [...ownedRootFiles, "autostart.mjs"] : ownedRootFiles;
+  const bootstrap = hasAutostart ? ["installer-helper.mjs", "autostart.mjs"] : ["installer-helper.mjs"];
+  const payload = state.payloadFiles.filter(name => name.toLowerCase() !== uninstallerRuntime);
+  const runtime = state.payloadFiles.filter(name => name.toLowerCase() === uninstallerRuntime);
   // Validate every target before the first deletion. Never follow junctions or
   // remove an unlisted file, including files added by the user after installation.
-  for (const name of state.payloadFiles) {
-    const target = join(appDir, ...name.split("/"));
-    await noLinks(target);
-    const info = await stat(target);
-    if (info && !info.isFile()) fail("INSTALL_OWNER_INVALID", "A managed file is no longer a regular file; no files were removed.");
-  }
-  for (const name of rootFiles) {
-    const target = join(options.installDir, name);
-    await noLinks(target);
-    const info = await stat(target);
-    if (info && !info.isFile()) fail("INSTALL_OWNER_INVALID", "A managed program file was replaced by a directory; no files were removed.");
-  }
-  await recheckDaemonLock(options.dataDir, lock, lockProcesses);
+  for (const name of state.payloadFiles) await ownedFile(installDir, `app/${name}`);
+  for (const name of [...ownedRootFiles, ...bootstrap]) await ownedFile(installDir, name);
+  await recheckDaemonLock(dataDir, lock, lockProcesses);
   if (process.platform === "win32" && hasAutostart) {
-    await windowsAutostart("disable", { programDir: appDir, dataDir: options.dataDir });
+    await windowsAutostart("disable", { programDir: appDir, dataDir });
+    await recheckDaemonLock(dataDir, lock, lockProcesses);
   }
-  for (const name of state.payloadFiles) await removeOwnedFile(appDir, name);
-  await pruneEmptyDirectories(appDir, state.payloadFiles);
-  for (const name of rootFiles) await removeOwnedFile(options.installDir, name);
-  await unlink(join(options.installDir, markerName));
-  return { dataRetained: true, dataDir: options.dataDir };
+  // NSIS copies the runtime and helper scripts before executing this step.
+  // Preserve those sources until ordinary removals have completed.
+  for (const name of payload) await removeOwnedFile(installDir, `app/${name}`);
+  await pruneEmptyDirectories(appDir, payload);
+  for (const name of [...ownedRootFiles, ...bootstrap]) await removeOwnedFile(installDir, name);
+  for (const name of runtime) await removeOwnedFile(installDir, `app/${name}`);
+  await pruneEmptyDirectories(appDir, runtime);
+  await removeOwnedFile(installDir, markerName);
+  return { dataRetained: true, dataDir };
 }
 
 async function main(args) {
@@ -520,7 +543,7 @@ async function main(args) {
     };
     const reason = /^(INSTALL|WINDOWS)_[A-Z_]+:/.test(error.message) ? error.message
       : details[error.code] ?? "INSTALL_FAILED: Windows could not complete this phase.";
-    const file = safeRelative(error.managedFile) ? ` File: app/${error.managedFile}` : "";
+    const file = safeRelative(error.managedFile) ? ` File: ${error.managedFile}` : "";
     await report((previousLabel ? `${previousLabel} - ${reason}` : reason) + file);
     process.exitCode = /^INSTALL_(?:BUSY|DAEMON_LOCKED):/.test(reason) ? 20 : 21;
   }

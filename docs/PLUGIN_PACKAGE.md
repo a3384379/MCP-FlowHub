@@ -24,7 +24,7 @@ codex plugin marketplace add "/完整路径/解压后的FlowHub目录"
 codex plugin add flowhub@flowhub-local
 ```
 
-从 alpha.11 起，个人 FlowHub 插件可在后台离线时完成 MCP 握手。首次调用 FlowHub 工具或打开工作区时，启动器才检查并按需拉起后台。启动器只复用同一数据目录中构建匹配的后台，从 alpha.12 起，无论后台崩溃还是正常退出，按需启动时都优先沿用该工作区上次的端口。默认环回端口为 18473。工作区离线且原端口被占用时，可用 `flowhub-plugin ensure --port PORT` 为该工作区重新选择空闲端口。其他本机入口仍可在独立终端用 `./flowhub-plugin start` 前台运行。连接后可用以下命令检查。
+从 alpha.11 起，个人 FlowHub 插件可在后台离线时完成 MCP 握手。首次调用 FlowHub 工具或打开工作区时，启动器才检查并按需拉起后台。启动器只复用同一数据目录中构建匹配的后台，从 alpha.12 起，无论后台崩溃还是正常退出，按需启动时都优先沿用该工作区上次的端口。默认环回端口为 18473。从 alpha.13 起，按需启动遇到原端口被占用时会为这个工作区选择空闲环回端口。需要指定端口时，可用 `flowhub-plugin ensure --port PORT`。指定端口被占用时会报告冲突。其他本机入口仍可在独立终端用 `./flowhub-plugin start` 前台运行。连接后可用以下命令检查。
 
 ```sh
 ./flowhub-plugin doctor

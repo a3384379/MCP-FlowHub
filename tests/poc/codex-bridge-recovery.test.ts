@@ -1,14 +1,17 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import type { CallToolResult } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { createLocalHttp } from "../../apps/daemon/src/http.js";
 import { EXECUTION_TOOL_NAMES, TOOL_NAMES, result } from "../../packages/contracts/src/index.js";
-import { createClient } from "../../packages/mcp-connectors/src/index.js";
+import { createClient, type Era } from "../../packages/mcp-connectors/src/index.js";
 import { createHubServer } from "../../packages/mcp-server/src/index.js";
 import {
   renderSidebarResource,
@@ -20,24 +23,22 @@ import {
 const token = "b".repeat(64);
 const bridgeModule = new URL("../../apps/mcp-bridge/src/index.js", import.meta.url).href;
 
-async function bridge(t: TestContext, restricted = false) {
+async function bridge(t: TestContext, mode: "personal" | "restricted" | "plain" = "personal", era: Era = "modern") {
   const folder = await mkdtemp(join(tmpdir(), "flowhub-bridge-test-"));
   const control = join(folder, "lifecycle");
   const probes = join(folder, "probes");
-  const tokenFile = join(folder, restricted ? "restricted-token" : "execution-token");
-  const client = createClient("modern", "flowhub-bridge-recovery-test");
+  const tokenFile = join(folder, mode === "restricted" ? "restricted-token" : "execution-token");
+  const client = createClient(era, "flowhub-bridge-recovery-test");
   t.after(async () => {
     await client.close();
     await rm(folder, { recursive: true, force: true });
   });
-  const transport = new StdioClientTransport({
-    command: process.execPath,
-    args: ["--input-type=module", "--eval", `
+  const args = ["--input-type=module", "--eval", `
       import { appendFile, readFile } from "node:fs/promises";
       import { setTimeout as delay } from "node:timers/promises";
       import { startBridge } from ${JSON.stringify(bridgeModule)};
-      const [folder, control, probes, tokenFile] = process.argv.slice(1);
-      await startBridge(folder, tokenFile, true, {
+      const [folder, control, probes, tokenFile, mode] = process.argv.slice(1);
+      await startBridge(folder, mode === "restricted" ? tokenFile : undefined, mode !== "plain", {
         prepareDaemon: async signal => {
           await appendFile(probes, "probe\\n");
           const options = JSON.parse(await readFile(control, "utf8"));
@@ -46,10 +47,13 @@ async function bridge(t: TestContext, restricted = false) {
           return options;
         },
       });
-    `, folder, control, probes, ...(restricted ? [tokenFile] : [])],
+    `, folder, control, probes, tokenFile, mode];
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args,
     stderr: "pipe",
   });
-  return { folder, control, probes, tokenFile, client, transport };
+  return { folder, control, probes, tokenFile, client, transport, args };
 }
 
 function barrier() {
@@ -60,7 +64,8 @@ function barrier() {
 
 async function daemon(t: TestContext, options: {
   restricted?: boolean;
-  dropMutation?: boolean;
+  expandedCatalog?: boolean;
+  dropTool?: string;
   generation?: string;
   port?: number;
   slowQuery?: string;
@@ -75,7 +80,7 @@ async function daemon(t: TestContext, options: {
       calls.push(name);
       if (sidebar && name === SIDEBAR_TOOL) return sidebarOpened({ items: [], hasMore: false });
       return result({ origin });
-    }, options.restricted ? EXECUTION_TOOL_NAMES : TOOL_NAMES,
+    }, options.restricted && !options.expandedCatalog ? EXECUTION_TOOL_NAMES : TOOL_NAMES,
     sidebar ? { readSidebar: () => renderSidebarResource(origin) } : {}),
   options.restricted ? "a".repeat(64) : token,
   options.restricted ? header => header === "Bearer " + token ? "restricted" : undefined : undefined,
@@ -87,8 +92,8 @@ async function daemon(t: TestContext, options: {
       params?: { name?: string; arguments?: { query?: string } };
     } | undefined;
     if (body?.method === "tools/list") toolLists++;
-    if (options.dropMutation && body?.method === "tools/call" && body.params?.name === "workflow_draft_create") {
-      calls.push(body.params.name);
+    if (options.dropTool && body?.method === "tools/call" && body.params?.name === options.dropTool) {
+      calls.push(options.dropTool);
       reply.hijack();
       request.raw.socket.destroy();
     }
@@ -303,6 +308,43 @@ test("closing STDIO interrupts the connection wait without dispatch", async t =>
   assert.deepEqual(live.calls, []);
 });
 
+test("closing the STDIO output interrupts the shared startup after the SDK closes the transport", async t => {
+  const b = await bridge(t);
+  const live = await daemon(t);
+  await writeFile(b.tokenFile, token);
+  await endpoint(b.folder, live.origin);
+  await writeFile(b.control, JSON.stringify({ generation: "current", origin: live.origin, delay: 10000 }));
+  const child = spawn(process.execPath, b.args, { stdio: ["pipe", "pipe", "pipe"] });
+  const exited = once(child, "exit");
+  t.after(async () => {
+    child.stdin.destroy();
+    if (child.exitCode === null) child.kill();
+    await exited;
+  });
+  child.stdin.on("error", () => {});
+  const lines = createInterface({ input: child.stdout });
+  const initialized = once(lines, "line");
+  const send = (message: object) => child.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n");
+  send({ id: 1, method: "initialize", params: {
+    protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "broken-stdio", version: "1" },
+  } });
+  const [line] = await initialized;
+  assert.equal(JSON.parse(line).id, 1);
+  send({ method: "notifications/initialized" });
+  send({ id: 2, method: "tools/call", params: { name: "workflow_search", arguments: { query: "shutdown" } } });
+  await waitForProbe(b.probes);
+  lines.close();
+  child.stdout.destroy();
+  // A catalog response writes to the broken pipe while the first request waits.
+  send({ id: 3, method: "tools/list" });
+  await Promise.race([
+    exited,
+    delay(1500, undefined, { ref: false }).then(() => { throw new Error("Broken STDIO output left daemon preparation running"); }),
+  ]);
+  assert.equal(child.exitCode, 0);
+  assert.deepEqual(live.calls, []);
+});
+
 
 test("the authenticated transport rejects a new daemon at the already verified port", async t => {
   const b = await bridge(t);
@@ -341,7 +383,7 @@ test("a warm stale connection cannot dispatch to the next daemon at the same por
 
 test("a lost mutation response is never dispatched again, and the next call reconnects", async t => {
   const b = await bridge(t);
-  const live = await daemon(t, { dropMutation: true });
+  const live = await daemon(t, { dropTool: "workflow_draft_create" });
   await b.client.connect(b.transport);
   await writeFile(b.tokenFile, token);
   await endpoint(b.folder, live.origin);
@@ -359,7 +401,7 @@ test("a lost mutation response is never dispatched again, and the next call reco
 });
 
 test("a token-file bridge keeps the eager authenticated execution surface", async t => {
-  const b = await bridge(t, true);
+  const b = await bridge(t, "restricted");
   const live = await daemon(t, { restricted: true });
   await writeFile(b.tokenFile, token + "\n");
   await writeFile(join(b.folder, "endpoint.json"), JSON.stringify({ port: Number(new URL(live.origin).port) }));
@@ -369,3 +411,46 @@ test("a token-file bridge keeps the eager authenticated execution surface", asyn
   assert.deepEqual(search.structuredContent, { origin: live.origin });
   await assert.rejects(readFile(b.probes), { code: "ENOENT" });
 });
+
+for (const mode of ["plain", "restricted"] as const) {
+  test(`${mode} STDIO authenticates the replacement endpoint without repeating the lost command`, async t => {
+    const b = await bridge(t, mode, mode === "restricted" ? "legacy" : "modern");
+    const restricted = mode === "restricted";
+    const first = await daemon(t, { restricted, dropTool: "workflow_start" });
+    const replacement = await daemon(t, { restricted, expandedCatalog: true });
+    const setEndpoint = (origin: string) => writeFile(join(b.folder, "endpoint.json"),
+      JSON.stringify({ port: Number(new URL(origin).port) }));
+    await writeFile(b.tokenFile, token);
+    await setEndpoint(first.origin);
+    await b.client.connect(b.transport, { timeout: 3000 });
+    const advertised = restricted ? EXECUTION_TOOL_NAMES : TOOL_NAMES;
+    const catalog = async () => (await b.client.listTools()).tools.map(tool => tool.name).sort();
+    assert.deepEqual(await catalog(), [...advertised].sort());
+
+    const start = await b.client.callTool({ name: "workflow_start", arguments: {
+      workflowId: "synthetic", version: "1", mode: "auto", inputs: {}, idempotencyKey: "bridge-mutation",
+    } });
+    assert.match(toolError(start, "DAEMON_UNAVAILABLE"), /Verify the operation's status/);
+    assert.deepEqual(first.calls, ["workflow_start"]);
+    assert.deepEqual(replacement.calls, []);
+    await setEndpoint(replacement.origin);
+
+    const search = () => b.client.callTool({ name: "workflow_search", arguments: { query: "reconnected" } });
+    if (restricted) {
+      await writeFile(join(b.folder, "execution-token"), "a".repeat(64));
+      await rm(b.tokenFile);
+      toolError(await search(), "DAEMON_UNAVAILABLE");
+      assert.equal(replacement.requests(), 0);
+      await writeFile(b.tokenFile, token);
+    }
+    assert.deepEqual((await search()).structuredContent, { origin: replacement.origin });
+    assert.deepEqual(await catalog(), [...advertised].sort());
+    if (restricted) {
+      await assert.rejects(b.client.callTool({ name: "workflow_draft_create", arguments: {} }));
+      await assert.rejects(b.client.readResource({ uri: SIDEBAR_RESOURCE_URI }));
+    }
+    assert.deepEqual(first.calls, ["workflow_start"]);
+    assert.deepEqual(replacement.calls, ["workflow_search"]);
+    await assert.rejects(access(b.probes), { code: "ENOENT" });
+  });
+}
