@@ -34,7 +34,7 @@ export function mockStdioTransport(entry: string) {
   });
 }
 
-export function localHttpTransport(url: URL, token: string) {
+export function localHttpTransport(url: URL, token: string, expectedBoot?: string) {
   // S0 supports local synthetic endpoints only. No redirects or auth fallback.
   if (
     url.protocol !== "http:" ||
@@ -48,7 +48,10 @@ export function localHttpTransport(url: URL, token: string) {
   }
   return new StreamableHTTPClientTransport(url, {
     requestInit: {
-      headers: { Authorization: `Bearer ${token}` },
+      headers: {
+        Authorization: `Bearer ${token}`,
+        ...(expectedBoot ? { "X-FlowHub-Expected-Boot": expectedBoot } : {}),
+      },
       redirect: "error",
     },
   });

@@ -4,17 +4,22 @@ import { realpathSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { defaultDataDir, readEndpoint } from "./local-config.js";
+import { bootAuthorizationToken, defaultDataDir, readEndpoint } from "./local-config.js";
+import { daemonStartupMessage, recordDaemonFailure } from "./diagnostics.js";
 import type { SidebarLifecycle } from "../../mcp-bridge/src/index.js";
 
-export async function inspectMcpConnection(dataDir: string, tokenFile?: string) {
-  const { url, token } = await readEndpoint(dataDir, tokenFile);
+export async function inspectMcpConnection(
+  dataDir: string, tokenFile?: string, expected?: { generation: string; origin: string },
+) {
+  const boot = tokenFile ? undefined : expected;
+  const { url, token } = await readEndpoint(dataDir, tokenFile, boot);
   const { createClient, localHttpTransport, protocolEvidence } = await import(
     "../../../packages/mcp-connectors/src/index.js"
   );
   const client = createClient("modern", "flowhub-doctor");
   try {
-    await client.connect(localHttpTransport(new URL(url), token), { timeout: 5000 });
+    const credential = boot ? bootAuthorizationToken(token, boot.generation) : token;
+    await client.connect(localHttpTransport(new URL(url), credential, boot?.generation), { timeout: 5000 });
     const { tools } = await client.listTools();
     return { ...protocolEvidence(client, "http"), tools: tools.map(tool => tool.name), phase: RELEASE_PHASE };
   } finally {
@@ -54,17 +59,31 @@ export async function main(args = process.argv.slice(2), lifecycle?: SidebarLife
     const rawPort = values.port ?? "18473";
     if (!/^\d+$/.test(rawPort) || Number(rawPort) > 65535)
       throw new Error("CLI_INPUT_INVALID: port must be 0..65535.");
-    const { startDaemon } = await import("./index.js");
-    const daemon = await startDaemon({ dataDir, port: Number(rawPort) });
+    const onCrash = (error: Error) => recordDaemonFailure(dataDir, "runtime", error);
+    process.on("uncaughtExceptionMonitor", onCrash);
+    let daemon;
+    try {
+      const { startDaemon } = await import("./index.js");
+      daemon = await startDaemon({
+        dataDir,
+        port: Number(rawPort),
+        onExecutionFailure: (code: string) => recordDaemonFailure(dataDir, "execution", code),
+      });
+    } catch (error) {
+      process.off("uncaughtExceptionMonitor", onCrash);
+      recordDaemonFailure(dataDir, "startup", error);
+      throw new Error(daemonStartupMessage(error));
+    }
     console.error(`FlowHub ready on 127.0.0.1:${daemon.port} (loopback only).`);
     let stopping = false;
     const stop = () => {
       if (stopping) return;
       stopping = true;
-      void daemon.close().catch(() => {
+      void daemon.close().catch((error: unknown) => {
+        recordDaemonFailure(dataDir, "shutdown", error);
         console.error("SHUTDOWN_FAILED");
         process.exitCode = 1;
-      });
+      }).finally(() => process.off("uncaughtExceptionMonitor", onCrash));
     };
     process.once("SIGINT", stop);
     process.once("SIGTERM", stop);
@@ -122,7 +141,7 @@ if (
     // Do not print SDK stacks, headers or tokens.
     const message =
       error instanceof Error &&
-      /^(DAEMON_|TOKEN_|PORT_|CLI_|RESTORE_)/.test(error.message)
+      /^(DAEMON_|TOKEN_|PORT_|CLI_|RESTORE_|MIGRATION_MISMATCH:|STARTUP_FAILED:|SQLITE_[A-Z_]+:|E(?:ACCES|PERM|NOSPC|ROFS|MFILE|NFILE|NOENT|IO|BUSY|ADDRINUSE):)/.test(error.message)
         ? error.message
         : "STARTUP_FAILED: check runtime version, data-directory permissions and the local service.";
     console.error(message);

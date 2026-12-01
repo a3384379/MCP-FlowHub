@@ -1,4 +1,5 @@
-import { readFile, writeFile, unlink, readdir } from "node:fs/promises";
+import { readFile, writeFile, unlink, readdir, rename, rm } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
 import { join, resolve, extname } from "node:path";
 import { openStore } from "../../../packages/persistence/src/index.js";
 import { MIGRATIONS, validateMigrations } from "../../../packages/persistence/src/migrations.js";
@@ -28,7 +29,13 @@ import {
   loadOrCreateToken,
 } from "./local-config.js";
 import { createLocalHttp, WEB_POLICY } from "./http.js";
-export async function startDaemon(options: { dataDir: string; port: number; providerFactory?:ProviderFactory;hostDiscoveryRuntime?:import("../../../packages/host-discovery/src/index.js").DiscoveryRuntime }) {
+export async function startDaemon(options: {
+  dataDir: string;
+  port: number;
+  providerFactory?: ProviderFactory;
+  hostDiscoveryRuntime?: import("../../../packages/host-discovery/src/index.js").DiscoveryRuntime;
+  onExecutionFailure?: (code: string) => void;
+}) {
   const dataDir = await prepareDataDir(options.dataDir),
     unlock = await acquireLock(dataDir);
   let store: ReturnType<typeof openStore> | undefined,
@@ -36,14 +43,27 @@ export async function startDaemon(options: { dataDir: string; port: number; prov
     engine: Engine | undefined,
     application: Application | undefined;
   let endpointWritten = false;
+  const bootId = randomUUID();
+  const writeRuntimeRecord = async (name: string, value: object) => {
+    const pending = join(dataDir, `.${name}-${bootId}.tmp`);
+    try {
+      await writeFile(pending, JSON.stringify(value), { flag: "wx", mode: 0o600 });
+      await rename(pending, join(dataDir, name));
+    } finally {
+      await rm(pending, { force: true }).catch(() => {});
+    }
+  };
+  let ready = false;
   let stopping = false;
+  let engineClosed: Promise<void> | undefined;
+  const closeEngine = () => engineClosed ??= engine?.close() ?? Promise.resolve();
   let resourcesClosed: Promise<void> | undefined;
   const closeResources = () => resourcesClosed ??= (async () => {
     // All workers must finish their final durable state transitions while the
     // database and Vault are still available, including partial startup failure.
     let failure:unknown;
     try { await application?.close(); } catch(error) { failure=error; }
-    try { await engine?.close(); } catch(error) { failure??=error; }
+    try { await closeEngine(); } catch(error) { failure??=error; }
     // A failing preClose hook can prevent Fastify's onClose hooks from running.
     // Erase the in-memory key here as well, after all durable workers settle.
     engine?.vault.lock();
@@ -61,6 +81,11 @@ export async function startDaemon(options: { dataDir: string; port: number; prov
     }
   };
   try {
+    const buildInfo = await readFile(join(projectRoot, "build-info.json")).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return undefined;
+      throw error;
+    });
+    const buildId = buildInfo && createHash("sha256").update(buildInfo).digest("hex");
     const token = await loadOrCreateToken(dataDir);
     store = openStore(join(dataDir, "flowhub.sqlite"));
     const applied=validateMigrations(store.db,true);
@@ -72,14 +97,13 @@ export async function startDaemon(options: { dataDir: string; port: number; prov
       repo = new Repository(store.db),
       vault = new Vault(repo);
     vault.openLocal();
-    engine = new Engine(repo, vault, new Connectors(repo, vault));
+    engine = new Engine(repo, vault, new Connectors(repo, vault), false, options.onExecutionFailure);
     await engine.seed();
     if (repo.activeRuns().some(r => r.state === "WAITING_APPROVAL" ||
       r.snapshot?.workflow?.nodes?.some((n: { type: string }) => n.type === "approval"))) {
       const { backupDirectory } = await import("../../../packages/admin-api/src/local-backups.js");
       await repo.backup(join(await backupDirectory(dataDir, true), "pre-legacy-retirement-" + instanceId + ".sqlite"));
     }
-    engine.recover();
     application=new Application(engine,{...(options.providerFactory?{providerFactory:options.providerFactory}:{}),...(options.hostDiscoveryRuntime?{hostDiscoveryRuntime:options.hostDiscoveryRuntime}:{})});
     const service=application;
     const launches = new CodexLaunches();
@@ -90,7 +114,7 @@ export async function startDaemon(options: { dataDir: string; port: number; prov
           try {
             if(stopping)throw new HubError("SERVICE_STOPPING","FlowHub is stopping.",503);
             if (codexSidebar && name === SIDEBAR_TOOL && Object.keys(args).length === 0)
-              return sidebarOpened(service.authoring.sidebarWorkflows(subject));
+              return sidebarOpened(service.authoring.sidebarWorkflows(subject), localOrigin() + "/");
             return result({
               ...await service.handle(name, args, subject),
               instanceId,
@@ -114,9 +138,11 @@ export async function startDaemon(options: { dataDir: string; port: number; prov
           .all("clients")
           .find((c) => !c.revoked && c.tokenHash === hash(header.slice(7)))?.id;
       },
+      bootId,
     );
     app.addHook("onRequest",async (_request,reply)=>{
       if(stopping)return reply.code(503).send({error:{code:"SERVICE_STOPPING",message:"FlowHub is stopping."}});
+      if(!ready)return reply.code(503).send({error:{code:"SERVICE_STARTING",message:"FlowHub is starting."}});
     });
     // Fastify invokes this before its onClose hook locks the Vault. Setting the
     // gate synchronously in close() prevents new work during worker shutdown.
@@ -126,7 +152,10 @@ export async function startDaemon(options: { dataDir: string; port: number; prov
       status: "ok",
       version: VERSION,
       phase: RELEASE_PHASE,
+      bootId,
+      ...(buildId && { buildId }),
       syntheticOnly: false,
+      execution: service.engine.executionHealth,
     }));
     const webRoot = resolve(projectRoot, "web-dist"),
       files = new Map<string, { body: Buffer; type: string }>();
@@ -184,12 +213,12 @@ export async function startDaemon(options: { dataDir: string; port: number; prov
     await app.listen({ host: "127.0.0.1", port: options.port });
     const port = (app.server.address() as { port: number }).port;
     service.registry.setSelfIdentity({endpoints:[`http://127.0.0.1:${port}/mcp`],instanceId});
-    await writeFile(
-      join(dataDir, "endpoint.json"),
-      JSON.stringify({ port, pid: process.pid, instanceId }),
-      { mode: 0o600 },
-    );
+    await writeRuntimeRecord("endpoint.json", { port, pid: process.pid, instanceId, bootId });
     endpointWritten = true;
+    // Recovery schedules work on the next microtask. Publish the usable endpoint
+    // first, and commit recovery before accepting requests or scheduling dispatch.
+    repo.tx(() => engine!.recover());
+    ready = true;
     let closePromise: Promise<void>|undefined;
     return {
       port,
@@ -200,6 +229,9 @@ export async function startDaemon(options: { dataDir: string; port: number; prov
       close: () => {
         if(closePromise)return closePromise;
         stopping = true;
+        // Stop dequeuing synchronously. Fastify and the other workers may
+        // take a turn to reach preClose, but SQLite stays open for in-flight results.
+        void closeEngine().catch(() => {});
         closePromise=(async()=>{
           try {
             await closeHttp();
@@ -207,7 +239,11 @@ export async function startDaemon(options: { dataDir: string; port: number; prov
             try {
               await closeResources();
             } finally {
-              try { await unlink(join(dataDir, "endpoint.json")); }
+              try {
+                // Preserve the port preference without leaving a stale live endpoint.
+                await writeRuntimeRecord("last-listen.json", { port }).catch(() => {});
+                await unlink(join(dataDir, "endpoint.json"));
+              }
               finally { try { store!.close(); } finally { await unlock(); } }
             }
           }
@@ -217,12 +253,15 @@ export async function startDaemon(options: { dataDir: string; port: number; prov
     };
   } catch (error) {
     stopping=true;
+    // Prevent any recovery tasks queued before a failed transaction from running.
+    void closeEngine().catch(() => {});
     // A listener/configuration failure must close the Application too. Preserve
     // the startup error while attempting every cleanup, even if one hook fails.
     await closeHttp().catch(()=>{});
     await closeResources().catch(()=>{});
-    try { if (endpointWritten) await unlink(join(dataDir, "endpoint.json")); }
-    finally { try { store?.close(); } finally { await unlock(); } }
+    if (endpointWritten) await unlink(join(dataDir, "endpoint.json")).catch(() => {});
+    try { store?.close(); } catch { /* Preserve the startup error. */ }
+    await unlock().catch(() => {});
     if ((error as NodeJS.ErrnoException).code === "EADDRINUSE")
       throw new Error(
         "PORT_IN_USE: choose a free --port. No other process was stopped.",

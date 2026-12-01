@@ -3,71 +3,121 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
-import { randomUUID } from "node:crypto";
-import { realpathSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { constants, realpathSync } from "node:fs";
 import { execFile, fork } from "node:child_process";
 import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 
 const exec = promisify(execFile);
 
-async function readyDaemon(dataDir) {
+async function daemonRecord(dataDir, name) {
+  const path = join(dataDir, name);
+  if (!(await lstat(path)).isFile()) return;
+  const file = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
   try {
-    const { pid, port } = JSON.parse(await readFile(join(dataDir, "endpoint.json"), "utf8"));
-    const lock = JSON.parse(await readFile(join(dataDir, "daemon.lock"), "utf8"));
-    if (pid !== lock.pid || !Number.isInteger(pid) || pid <= 0 || pid > 0x7fffffff ||
+    const info = await file.stat();
+    if (!info.isFile() || info.size > 1024) return;
+    const buffer = Buffer.alloc(1025);
+    const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
+    if (bytesRead < buffer.length) return JSON.parse(buffer.toString("utf8", 0, bytesRead));
+  } finally {
+    await file.close();
+  }
+}
+
+async function readyDaemon(dataDir, timeout = 400, signal) {
+  try {
+    signal?.throwIfAborted();
+    const { pid, port, bootId } = await daemonRecord(dataDir, "endpoint.json") ?? {};
+    const lock = await daemonRecord(dataDir, "daemon.lock");
+    if (pid !== lock?.pid || !Number.isInteger(pid) || pid <= 0 || pid > 0x7fffffff ||
         !Number.isInteger(port) || port < 1 || port > 65535) return;
     process.kill(pid, 0);
-    const response = await fetch(`http://127.0.0.1:${port}/api/v1/health`, {
-      redirect: "error", signal: AbortSignal.timeout(400),
+    const origin = `http://127.0.0.1:${port}`;
+    const requestTimeout = AbortSignal.timeout(timeout);
+    const response = await fetch(origin + "/api/v1/health", {
+      redirect: "error", signal: signal ? AbortSignal.any([requestTimeout, signal]) : requestTimeout,
     });
     if (!response.ok) return;
     const health = await response.json();
-    if (health.status === "ok" && ["ALPHA", "RC"].includes(health.phase))
-      return { version: health.version, generation: `${pid}:${port}` };
+    if (health.status === "ok" && ["ALPHA", "RC"].includes(health.phase) && bootId === health.bootId)
+      return { version: health.version, buildId: health.buildId, generation: bootId, origin, degraded: health.execution?.status === "degraded" };
   } catch {
+    signal?.throwIfAborted();
     // The endpoint may be stale or not yet published by a concurrent startup.
   }
 }
 
-async function ensurePluginDaemon(cli, dataDir, version) {
+async function ensurePluginDaemon(cli, dataDir, build, port, signal) {
   const checkVersion = health => {
-    if (health.version !== version)
-      throw new Error("DAEMON_VERSION_MISMATCH: stop the older or newer FlowHub service before opening this plugin.");
-    return health.generation;
+    if (health.version !== build.version || health.buildId !== build.id ||
+        !/^[a-f0-9-]{36}$/.test(health.generation ?? ""))
+      throw new Error("DAEMON_VERSION_MISMATCH: the active FlowHub service belongs to a different build. Stop it before opening this plugin.");
+    return { generation: health.generation, origin: health.origin };
   };
-  const running = await readyDaemon(dataDir);
+  const running = await readyDaemon(dataDir, 400, signal);
   if (running) return checkVersion(running);
 
-  // The launcher owns startup. The MCP bridge that follows still only forwards.
-  const child = fork(cli, ["serve", "--data-dir", dataDir], {
-    detached: true,
-    execArgv: [],
-    stdio: ["ignore", "ignore", "ignore", "ipc"],
-    windowsHide: true,
-  });
-  let startupError;
-  child.on("message", message => {
-    if (typeof message?.startupError === "string") startupError = message.startupError;
-  });
-  child.on("error", () => { startupError ??= "STARTUP_FAILED"; });
-  child.on("exit", () => { startupError ??= "STARTUP_FAILED"; });
-  child.unref();
-  const deadline = performance.now() + 7500;
-  try {
-    do {
-      const ready = await readyDaemon(dataDir);
-      if (ready) return checkVersion(ready);
-      // Another launcher may already own the data directory and still be booting.
-      if (startupError && !startupError.startsWith("DAEMON_ALREADY_RUNNING:"))
-        throw new Error(startupError);
-      await delay(100);
-    } while (performance.now() < deadline);
-    throw new Error(startupError ??
-      "DAEMON_STARTUP_TIMEOUT: FlowHub did not become ready. Check the service with flowhub-plugin status.");
-  } finally {
-    if (child.connected) child.disconnect();
+  const explicitPort = port !== undefined;
+  if (port === undefined) {
+    // A crash leaves the current endpoint. A clean shutdown leaves only a port hint.
+    for (const name of ["endpoint.json", "last-listen.json"]) {
+      const hint = await daemonRecord(dataDir, name).catch(() => undefined);
+      if (Number.isInteger(hint?.port) && hint.port > 0 && hint.port <= 65535) {
+        port = String(hint.port);
+        break;
+      }
+    }
   }
+  // The launcher owns startup. The MCP bridge that follows still only forwards.
+  let startupError;
+  let retriedAfterUnlock = false;
+  const deadline = performance.now() + 20000;
+  while (performance.now() < deadline) {
+    signal?.throwIfAborted();
+    const args = ["serve", "--data-dir", dataDir];
+    if (port !== undefined) args.push("--port", port);
+    const child = fork(cli, args, {
+      detached: true,
+      execArgv: [],
+      stdio: ["ignore", "ignore", "ignore", "ipc"],
+      windowsHide: true,
+    });
+    startupError = undefined;
+    const outcome = {};
+    child.on("message", message => {
+      if (typeof message?.startupError === "string") outcome.error = message.startupError;
+    });
+    child.on("error", () => { outcome.error ??= "STARTUP_FAILED"; });
+    child.on("exit", () => { outcome.error ??= "STARTUP_FAILED"; });
+    child.unref();
+    try {
+      do {
+        const ready = await readyDaemon(dataDir, 400, signal);
+        if (ready) return checkVersion(ready);
+        startupError = outcome.error;
+        // An implicit preference may become occupied while this workspace is stopped.
+        if (startupError?.startsWith("PORT_IN_USE:") && !explicitPort && port !== "0") {
+          port = "0";
+          break;
+        }
+        if (startupError && !startupError.startsWith("DAEMON_ALREADY_RUNNING:"))
+          throw new Error(startupError);
+        // A contender may have lost to a daemon that was already shutting down.
+        if (startupError && !retriedAfterUnlock &&
+            !await lstat(join(dataDir, "daemon.lock")).then(() => true, error => error.code !== "ENOENT")) {
+          retriedAfterUnlock = true;
+          break;
+        }
+        await delay(100, undefined, { signal });
+      } while (performance.now() < deadline);
+    } finally {
+      if (child.connected) child.disconnect();
+    }
+  }
+  throw new Error(startupError ??
+    "DAEMON_STARTUP_TIMEOUT: FlowHub is still unavailable. Retry the connection or check flowhub-plugin status.");
 }
 
 function ensureWindowsAutostart() {
@@ -75,13 +125,17 @@ function ensureWindowsAutostart() {
     throw new Error("PLUGIN_AUTOSTART_PLATFORM: this command uses the Windows Task Scheduler.");
 }
 
-async function probePlugin(root, dataDir, tokenFile) {
+async function probePlugin(root, dataDir, tokenFile, build) {
   const load = path => import(pathToFileURL(join(root, path)));
-  const [{ locateCodex }, { readLocalOrigin }, { inspectMcpConnection }, { windowsAutostart }] = await Promise.all([
-    load("dist/packages/host-discovery/src/index.js"), load("dist/apps/daemon/src/local-config.js"),
+  const [health, { locateCodex }, { inspectMcpConnection }, { windowsAutostart }, { readDaemonFailure }] = await Promise.all([
+    readyDaemon(dataDir, 3000), load("dist/packages/host-discovery/src/index.js"),
     load("dist/apps/daemon/src/cli.js"), load("scripts/windows-autostart.mjs"),
+    load("dist/apps/daemon/src/diagnostics.js"),
   ]);
-  const [plugin, daemon, autostart, mcp] = await Promise.all([
+  const daemon = health
+    ? { origin: health.origin + "/", state: health.degraded ? "degraded" : "healthy", sameBuild: health.version === build.version && health.buildId === build.id }
+    : { state: "unavailable" };
+  const [plugin, autostart, mcp] = await Promise.all([
     (async () => {
       const codexPath = await locateCodex();
       if (!codexPath) return { state: "codex_not_found" };
@@ -93,25 +147,14 @@ async function probePlugin(root, dataDir, tokenFile) {
         return { state: "unverified", codexPath, error: error.code };
       }
     })(),
-    (async () => {
-      try {
-        const origin = await readLocalOrigin(dataDir);
-        const response = await fetch(new URL("api/v1/health", origin), {
-          redirect: "error", signal: AbortSignal.timeout(3000),
-        });
-        if (!response.ok || (await response.json()).status !== "ok") return { state: "unhealthy" };
-        return { state: "healthy", origin: origin.href };
-      } catch {
-        return { state: "unavailable" };
-      }
-    })(),
     windowsAutostart("status", { programDir: root, dataDir })
       .catch(error => ({ state: "unverified", error: error.message })),
-    inspectMcpConnection(dataDir, tokenFile)
+    health ? inspectMcpConnection(dataDir, tokenFile, health.generation ? health : undefined)
       .then(info => ({ state: "connected", identity: tokenFile ? "restricted" : "personal", ...info }))
-      .catch(error => ({ state: "unverified", code: String(error.code ?? "MCP_UNAVAILABLE") })),
+      .catch(() => ({ state: "unverified", code: "MCP_UNAVAILABLE" }))
+      : { state: "unverified", code: "DAEMON_UNAVAILABLE" },
   ]);
-  return { plugin, daemon, autostart, mcp };
+  return { plugin, daemon, autostart, mcp, lastDaemonFailure: readDaemonFailure(dataDir) ?? null };
 }
 
 async function openDashboard(url) {
@@ -253,24 +296,24 @@ export async function main(args = process.argv.slice(2)) {
   const taskAction = command === "autostart" ? positionals[1] : undefined;
   if (values.help || !command) {
     console.log(
-      "FlowHub Codex 插件\n  flowhub-plugin start [--port 18473]\n  flowhub-plugin doctor\n  flowhub-plugin status\n  flowhub-plugin autostart enable|disable|status [--data-dir PATH] [--port 18473]\n  flowhub-plugin open\n  flowhub-plugin url\n  flowhub-plugin configure --data-dir PATH [--token-file PATH | --personal]\n  flowhub-plugin mcp\n\nCodex 连接个人插件时按需启动后台，也可在独立终端 start。Windows 登录自启由当前用户显式启用。安装方法见 docs/PLUGIN_PACKAGE.md。",
+      "FlowHub Codex 插件\n  flowhub-plugin start [--port 18473]\n  flowhub-plugin doctor\n  flowhub-plugin status\n  flowhub-plugin autostart enable|disable|status [--data-dir PATH] [--port 18473]\n  flowhub-plugin open\n  flowhub-plugin ensure [--port 18473]\n  flowhub-plugin url\n  flowhub-plugin configure --data-dir PATH [--token-file PATH | --personal]\n  flowhub-plugin mcp\n\n个人插件在使用 FlowHub 时按需启动后台，也可在独立终端 start。Windows 登录自启由当前用户显式启用。安装方法见 docs/PLUGIN_PACKAGE.md。",
     );
     return;
   }
   if (
     positionals.length !== (command === "autostart" ? 2 : 1) ||
-    !["start", "doctor", "status", "autostart", "configure", "mcp", "codex-mcp", "open", "url"].includes(command) ||
+    !["start", "doctor", "status", "autostart", "configure", "mcp", "codex-mcp", "open", "ensure", "url"].includes(command) ||
     (command === "autostart" && !["enable", "disable", "status"].includes(taskAction)) ||
     (command !== "configure" &&
       (values["token-file"] || values.personal || command !== "autostart" && values["data-dir"])) ||
-    (command !== "start" && taskAction !== "enable" && values.port)
+    (command !== "start" && command !== "ensure" && taskAction !== "enable" && values.port !== undefined)
   ) {
     throw new Error("PLUGIN_INPUT_INVALID: use a documented plugin command.");
   }
   const root = fileURLToPath(new URL("../", import.meta.url));
-  const build = JSON.parse(
-    await readFile(join(root, "build-info.json"), "utf8"),
-  );
+  const buildInfo = await readFile(join(root, "build-info.json"));
+  const build = JSON.parse(buildInfo);
+  build.id = createHash("sha256").update(buildInfo).digest("hex");
   if (
     build.os !== process.platform ||
     build.arch !== process.arch ||
@@ -280,13 +323,17 @@ export async function main(args = process.argv.slice(2)) {
       "PLUGIN_PLATFORM_MISMATCH: use the offline plugin built for this operating system, architecture and Node runtime.",
     );
   }
-  const { defaultDataDir, readLocalOrigin } = await import(
+  const { defaultDataDir } = await import(
     pathToFileURL(join(root, "dist/apps/daemon/src/local-config.js"))
   );
   const file = connectionFile(),
     connection = await readConnection(file, defaultDataDir());
+  const cli = join(root, "dist/apps/daemon/src/cli.js");
+  let preparing;
+  const prepareDaemon = signal => preparing ??= ensurePluginDaemon(cli, connection.dataDir, build, values.port, signal)
+    .finally(() => { preparing = undefined; });
   if (command === "status") {
-    console.log(JSON.stringify(await probePlugin(root, connection.dataDir, connection.tokenFile), null, 2));
+    console.log(JSON.stringify(await probePlugin(root, connection.dataDir, connection.tokenFile, build), null, 2));
     return;
   }
   if (command === "autostart") {
@@ -297,27 +344,26 @@ export async function main(args = process.argv.slice(2)) {
     }), null, 2));
     return;
   }
-  if (command === "url" || command === "open") {
-    const origin = await readLocalOrigin(connection.dataDir);
-    try {
-      const response = await fetch(new URL("api/v1/health", origin), {
-        redirect: "error",
-        signal: AbortSignal.timeout(3000),
-      });
-      const health = await response.json();
-      if (
-        !response.ok ||
-        health?.status !== "ok" ||
-        !["ALPHA", "RC"].includes(health.phase)
-      )
-        throw new Error();
-    } catch {
+  if ((command === "open" || command === "ensure") && !connection.tokenFile) {
+    if (values.port !== undefined && (!/^\d+$/.test(values.port) || Number(values.port) > 65535))
+      throw new Error("CLI_INPUT_INVALID: port must be 0..65535.");
+    const { origin } = await prepareDaemon();
+    const url = origin + "/";
+    console.log(url);
+    if (command === "open") await openDashboard(url);
+    return;
+  }
+  if (command === "url" || command === "open" || command === "ensure") {
+    if (values.port !== undefined)
+      throw new Error("PLUGIN_IDENTITY_REQUIRED: restricted connections use the existing daemon's port.");
+    const daemon = await readyDaemon(connection.dataDir, 3000);
+    if (!daemon)
       throw new Error(
         "DAEMON_UNAVAILABLE: start the configured FlowHub instance first.",
       );
-    }
-    console.log(origin.href);
-    if (command === "open") await openDashboard(origin.href);
+    const url = daemon.origin + "/";
+    console.log(url);
+    if (command === "open") await openDashboard(url);
     return;
   }
   if (command === "configure") {
@@ -333,10 +379,8 @@ export async function main(args = process.argv.slice(2)) {
     );
     return;
   }
-  const cli = join(root, "dist/apps/daemon/src/cli.js");
-  const prepareSidebar = () => ensurePluginDaemon(cli, connection.dataDir, build.version);
   const lifecycle = command === "codex-mcp" && !connection.tokenFile
-    ? { generation: await prepareSidebar(), prepareSidebar }
+    ? { prepareDaemon }
     : undefined;
   const { main: flowhub } = await import(pathToFileURL(cli));
   const bridge = command === "mcp" || command === "codex-mcp";
@@ -359,7 +403,7 @@ if (
   main().catch((error) => {
     const message = String(error.message);
     console.error(
-      /^(PLUGIN_|DAEMON_|TOKEN_|PORT_|CLI_|STARTUP_FAILED)/.test(message)
+      /^(PLUGIN_|DAEMON_|TOKEN_|PORT_|CLI_|RESTORE_INCOMPLETE:|MIGRATION_MISMATCH:|STARTUP_FAILED:|SQLITE_[A-Z_]+:|E(?:ACCES|PERM|NOSPC|ROFS|MFILE|NFILE|NOENT|IO|BUSY|ADDRINUSE):)/.test(message)
         ? message
         : "PLUGIN_STARTUP_FAILED: check the package, connection settings and local service.",
     );

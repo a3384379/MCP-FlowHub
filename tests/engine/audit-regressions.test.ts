@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setImmediate } from "node:timers/promises";
 import { McpServer, fromJsonSchema } from "@modelcontextprotocol/server";
 import { Client } from "@modelcontextprotocol/client";
 import { startDaemon } from "../../apps/daemon/src/index.js";
@@ -278,6 +279,8 @@ test("standard result refs accept non-synthetic local MCP evidence and retain st
     malformed = false,
     logCalls = 0,
     queryCalls = 0;
+  let requestFailure: { method: string; status: number } | undefined;
+  let failedRequests = 0;
   const logValue = () => ({
     synthetic,
     environment: "staging",
@@ -364,6 +367,12 @@ test("standard result refs accept non-synthetic local MCP evidence and retain st
     );
     return s;
   }, connectionToken);
+  server.addHook("preHandler", async (request, reply) => {
+    if (requestFailure && (request.body as Json)?.method === requestFailure.method) {
+      failedRequests++;
+      return reply.code(requestFailure.status).send({ error: "Synthetic upstream request failure" });
+    }
+  });
   await server.listen({ host: "127.0.0.1", port: 0 });
   t.after(() => server.close());
   const secret = await api("/secrets", {
@@ -470,7 +479,8 @@ test("standard result refs accept non-synthetic local MCP evidence and retain st
     { source: "log", target: "end", port: "next" },
   ];
   engine.saveDraft(simple, undefined, {});
-  engine.publish(simple.workflowId);
+  const readOnly = engine.publish(simple.workflowId);
+  assert.equal(readOnly.snapshot.bindings[0].verification.serverEnforcedReadOnly, true);
   for (const invalid of ["synthetic", "shape"]) {
     synthetic = invalid === "synthetic";
     malformed = invalid === "shape";
@@ -484,7 +494,64 @@ test("standard result refs accept non-synthetic local MCP evidence and retain st
     const failed = await wait(engine, run.runId, "FAILED");
     assert.equal(failed.waitingReason, "INPUT_INVALID");
     assert.equal(failed.artifacts.length, 0);
+    const [attempt] = engine.repo.attemptsForRun(run.runId);
+    assert.equal(attempt.state, "FAILED");
   }
+  // Exercise the same malformed response with a non-synthetic binding that lacks read-only evidence.
+  const legacyBinding = engine.repo.get("bindings", bindings.log!);
+  legacyBinding.id = "fixture-legacy-read-only-unverified";
+  delete legacyBinding.verification.serverEnforcedReadOnly;
+  engine.repo.insert("bindings", legacyBinding.id, legacyBinding);
+  const unknownWorkflow = { ...simple, workflowId: "runtime-unverified-outcome", bindings: { log: legacyBinding.id } };
+  engine.saveDraft(unknownWorkflow, undefined, {});
+  const unknownVersion = engine.publish(unknownWorkflow.workflowId);
+  assert.equal(unknownVersion.snapshot.bindings[0].simulationOnly, false);
+  assert.equal(unknownVersion.snapshot.bindings[0].verification.serverEnforcedReadOnly, undefined);
+  const callsBefore = logCalls;
+  const accepted = engine.start({
+    workflowId: unknownWorkflow.workflowId, version: unknownWorkflow.version,
+    mode: "auto", inputs: runInputs, idempotencyKey: "unknown-output",
+  });
+  const unknown = await wait(engine, accepted.runId, "OUTCOME_UNKNOWN");
+  assert.equal(unknown.waitingReason, "OUTPUT_INVALID");
+  assert.equal(unknown.artifacts.length, 0);
+  const attempts = engine.repo.attemptsForRun(accepted.runId);
+  assert.equal(attempts.length, 1);
+  assert.equal(attempts[0].state, "OUTCOME_UNKNOWN");
+  assert.equal(attempts[0].errorCode, "OUTPUT_INVALID");
+  assert.equal(logCalls, callsBefore + 1);
+
+  const startProbe = (idempotencyKey: string) => engine.start({
+    workflowId: unknownWorkflow.workflowId, version: unknownWorkflow.version,
+    mode: "auto", inputs: runInputs, idempotencyKey,
+  });
+  requestFailure = { method: "tools/list", status: 503 };
+  const unavailableBeforeDispatch = startProbe("connection-before-dispatch");
+  const unavailable = await wait(engine, unavailableBeforeDispatch.runId, "FAILED");
+  assert.equal(unavailable.waitingReason, "CONNECTION_FAILED");
+  assert.deepEqual(engine.repo.attemptsForRun(unavailable.runId), []);
+  assert.equal(failedRequests, 1);
+
+  failedRequests = 0;
+  requestFailure = { method: "tools/list", status: 401 };
+  const deniedBeforeDispatch = startProbe("authorization-before-dispatch");
+  const blocked = await wait(engine, deniedBeforeDispatch.runId, "BLOCKED");
+  assert.equal(blocked.waitingReason, "AUTH_REQUIRED");
+  assert.deepEqual(engine.repo.attemptsForRun(blocked.runId), []);
+  assert.equal(failedRequests, 1);
+  for (const status of [401, 403, 503]) {
+    failedRequests = 0;
+    requestFailure = { method: "tools/call", status };
+    const failedAfterDispatch = startProbe("request-failed-after-dispatch-" + status);
+    const uncertain = await wait(engine, failedAfterDispatch.runId, "OUTCOME_UNKNOWN");
+    assert.equal(uncertain.waitingReason, "OUTCOME_UNKNOWN");
+    const [deniedAttempt] = engine.repo.attemptsForRun(uncertain.runId);
+    assert.equal(deniedAttempt.state, "OUTCOME_UNKNOWN");
+    assert.equal(deniedAttempt.errorCode, "OUTCOME_UNKNOWN");
+    assert.throws(() => engine.resume(uncertain.runId), { code: "STATE_INVALID" });
+    assert.equal(failedRequests, 1);
+  }
+  requestFailure = undefined;
   // Publishing a declared synthetic contract under a real binding fails before dispatch.
   const current = engine.repo.get("connections", connection.id);
   const incompatible = structuredClone(current);
@@ -873,14 +940,14 @@ test("dispatch checks asynchronous revocation, cancellation, deadlines and locke
     engine.saveDraft(w, undefined, {});
     engine.publish(w.workflowId);
   }
-  function start(w: Workflow, owner = "execution") {
+  function start(w: Workflow, owner = "execution", idempotencyKey = crypto.randomUUID()) {
     return engine.start(
       {
         workflowId: w.workflowId,
         version: w.version,
         mode: w.mode,
         inputs,
-        idempotencyKey: crypto.randomUUID(),
+        idempotencyKey,
       },
       owner,
     );
@@ -981,7 +1048,8 @@ test("dispatch checks asynchronous revocation, cancellation, deadlines and locke
     queryGate = heldQueries;
     const beforeQueries = queryCalls;
     peak = 0;
-    const pending = [q1, q2, q1].map(w => start(w));
+    const queuedKey = crypto.randomUUID();
+    const pending = [start(q1), start(q2, "execution", queuedKey), start(q1)];
     await heldQueries.seen;
     await new Promise((resolve) => setTimeout(resolve, 80));
     assert.equal(
@@ -994,6 +1062,13 @@ test("dispatch checks asynchronous revocation, cancellation, deadlines and locke
         .length,
       2,
     );
+    const queued = engine.status(pending[1].runId);
+    assert.equal(queued.state, "QUEUED");
+    assert.deepEqual(start(q2, "execution", queuedKey), pending[1]);
+    await setImmediate();
+    const repeated = engine.status(queued.runId);
+    assert.equal(repeated.revision, queued.revision);
+    assert.deepEqual(repeated.events, queued.events);
     heldQueries.release();
     for (const state of pending) await wait(engine, state.runId, "SUCCEEDED");
     assert.equal(queryCalls - beforeQueries, 3);

@@ -12,9 +12,13 @@ import {
 } from "../../contracts/src/index.js";
 
 /** Transport-specific server instances share ONE daemon-owned handler. */
-export function createHubServer(handle: ToolHandler, names:readonly ToolName[]=TOOL_NAMES, options: {
-  readSidebar?: () => ReadResourceResult | Promise<ReadResourceResult>;
-} = {}): McpServer {
+export function createHubServer(
+  handle: (name: ToolName, args: Arguments, signal: AbortSignal) => ReturnType<ToolHandler>,
+  names: readonly ToolName[] = TOOL_NAMES,
+  options: {
+    readSidebar?: (signal: AbortSignal) => ReadResourceResult | Promise<ReadResourceResult>;
+  } = {},
+): McpServer {
   const readSidebar = names.includes(SIDEBAR_TOOL) ? options.readSidebar : undefined;
   const server = new McpServer(
     { name: "mcp-flowhub", version: VERSION },
@@ -26,7 +30,7 @@ export function createHubServer(handle: ToolHandler, names:readonly ToolName[]=T
     },
   );
   if (readSidebar) registerSidebarResource(server, readSidebar);
-  const call:ToolHandler=async(name,args)=>{
+  const call: typeof handle = async(name,args,signal)=>{
     const pending:unknown[]=[args];let elements=0;
     while(pending.length){const value=pending.pop();
       if(value&&typeof value==="object")for(const child of Object.values(value)){
@@ -36,7 +40,7 @@ export function createHubServer(handle: ToolHandler, names:readonly ToolName[]=T
     }
     const opensSidebar = readSidebar && name === SIDEBAR_TOOL && Object.keys(args).length === 0;
     if(!opensSidebar && !validArguments(name,args))return failure("INPUT_INVALID","Arguments do not match the fixed tool contract.");
-    return handle(name,args);
+    return handle(name,args,signal);
   };
   for (const name of names) {
     const entrypoint = readSidebar && name === SIDEBAR_TOOL;
@@ -56,16 +60,16 @@ export function createHubServer(handle: ToolHandler, names:readonly ToolName[]=T
           ].includes(name),
         },
       },
-      async (args) => call(name,args),
+      async (args, context) => call(name, args, context.mcpReq.signal),
     );
   }
   // McpServer's generic validation error is text-only. The public SDK request
   // handler keeps the advertised schemas and protocol adaptation while routing
   // rejected arguments through the same structured business error contract.
-  server.server.setRequestHandler("tools/call",async request=>{
+  server.server.setRequestHandler("tools/call",async (request, context)=>{
     const name=request.params.name as ToolName;
     if(!names.includes(name))throw new ProtocolError(ProtocolErrorCode.InvalidParams,"Tool "+request.params.name+" not found");
-    return server.server.projectCallToolResult(await call(name,request.params.arguments??{}),undefined);
+    return server.server.projectCallToolResult(await call(name, request.params.arguments??{}, context.mcpReq.signal),undefined);
   });
   return server;
 }

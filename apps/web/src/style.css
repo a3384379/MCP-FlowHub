@@ -667,6 +667,7 @@ dd {
 }
 .run-summary {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 18px;
   padding: 16px;
@@ -679,31 +680,118 @@ dd {
 }
 .run-grid {
   display: grid;
-  grid-template-columns: 270px minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
   gap: 20px;
   align-items: start;
 }
-.timeline > div {
+.run-trace-context {
+  margin-bottom: 14px;
+}
+.run-trace-focus {
+  padding: 10px 12px;
+  border-left: 3px solid #cb943c;
+  background: #fff8eb;
+  overflow-wrap: anywhere;
+}
+.run-trace-focus[data-state="FAILED"],
+.run-trace-focus[data-state="OUTCOME_UNKNOWN"] {
+  border-color: #be5365;
+  background: #fff1f3;
+}
+.run-trace-steps,
+.run-events {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.run-trace-step {
+  border-top: 1px solid var(--line);
+  padding: 12px 0;
+  overflow-wrap: anywhere;
+}
+.run-trace-step > summary {
+  display: grid;
+  grid-template-columns: 12px minmax(0, 1fr);
+  column-gap: 5px;
+  list-style: none;
+  cursor: pointer;
+}
+.run-trace-step > summary::-webkit-details-marker {
+  display: none;
+}
+.run-trace-step > summary::before {
+  content: "";
+  grid-column: 1;
+  grid-row: 1;
+  align-self: center;
+  justify-self: center;
+  border-left: 5px solid var(--muted);
+  border-top: 4px solid transparent;
+  border-bottom: 4px solid transparent;
+}
+.run-trace-step[open] > summary::before {
+  transform: rotate(90deg);
+}
+.run-trace-step > summary > * {
+  grid-column: 2;
+}
+.run-trace-line {
   display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 16px 0;
-  border-bottom: 1px solid #eef2f7;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+}
+.run-step-status,
+.run-step-offset,
+.run-step-caption {
+  color: var(--muted);
   font-size: 12px;
 }
-.timeline i {
-  font-style: normal;
-  color: #a5b8d2;
-}
-.timeline .done i {
-  color: #229575;
-}
-.timeline .badge {
+.run-step-offset,
+.run-events time {
   margin-left: auto;
-  font-size: 8px;
+  font-variant-numeric: tabular-nums;
 }
-.timeline strong {
-  font-weight: 500;
+.run-trace-step[data-state="SUCCEEDED"] .run-step-status {
+  color: #087157;
+}
+.run-trace-step[data-state="WAITING_AGENT"] .run-step-status {
+  color: #895216;
+}
+.run-trace-step[data-state="FAILED"] .run-step-status {
+  color: #a52b42;
+}
+.run-step-caption {
+  display: block;
+  margin-top: 3px;
+}
+.run-step-body {
+  margin-top: 10px;
+}
+.run-step-artifacts {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin: 10px 0;
+}
+.run-trace-link {
+  font-size: 12px;
+  padding: 4px 8px;
+}
+.run-original-events {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.run-events > li {
+  border-bottom: 1px solid #f0f3f8;
+  font-size: 12px;
+  padding: 8px 0;
+  overflow-wrap: anywhere;
+}
+.run-events time {
+  color: var(--muted);
 }
 .artifact {
   display: flex;
@@ -730,17 +818,26 @@ dd {
   font-size: 11px;
 }
 .run-artifact {
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  row-gap: 8px;
 }
 .run-artifact-meta {
-  flex: 1;
-  min-width: 0;
   overflow-wrap: anywhere;
 }
 .run-artifact-actions {
+  grid-column: 2;
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+}
+.run-artifact-actions button {
+  margin-left: 0;
+}
+.run-evidence-technical {
+  display: block;
+  overflow-wrap: anywhere;
 }
 .report-preview {
   display: block;
@@ -751,21 +848,6 @@ dd {
   border: 1px solid #d6e0ec;
   border-radius: 10px;
   background: #eef3f8;
-}
-.event {
-  display: flex;
-  gap: 15px;
-  align-items: center;
-  font-size: 11px;
-  padding: 10px 0;
-  border-bottom: 1px solid #f0f3f8;
-}
-.event strong {
-  font-weight: 500;
-}
-.event small {
-  margin-left: auto;
-  font-size: 10px;
 }
 .evidence pre {
   max-height: 620px;
@@ -964,7 +1046,7 @@ footer small {
     grid-template-columns: repeat(2, 1fr);
   }
   .run-grid {
-    grid-template-columns: 210px minmax(0, 1fr);
+    grid-template-columns: 1fr;
   }
   .binding-grid,
   .connection-grid,
@@ -1032,18 +1114,6 @@ footer small {
   }
   footer span {
     display: none;
-  }
-  .timeline {
-    display: flex;
-    gap: 12px;
-    overflow: auto;
-  }
-  .timeline > div {
-    min-width: 110px;
-    flex-wrap: wrap;
-  }
-  .event {
-    flex-wrap: wrap;
   }
 }
 @media (prefers-reduced-motion: reduce) {

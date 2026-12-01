@@ -6,7 +6,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import fs from "node:fs/promises";
-import { mkdir, mkdtemp, realpath, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { link, mkdir, mkdtemp, realpath, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -98,6 +98,27 @@ test("installer ownership preserves data and extra files across upgrade and unin
   assert.equal(await readFile(join(options.installDir, "personal.txt"), "utf8"), "EXTRA_ROOT_SENTINEL");
   await assert.rejects(readFile(join(options.installDir, "app/runtime/node.exe")), { code: "ENOENT" });
 });
+
+for (const oldFileMissing of [false, true]) {
+  test(`case-only upgrades preserve the replacement when the old file is ${oldFileMissing ? "missing" : "present"}`, async (t) => {
+    const options = await fixture(t);
+    await installApplication(options);
+    await put(options.installDir, "app/user-note.txt", "USER_FILE");
+    if (oldFileMissing) await rm(join(options.installDir, "app/obsolete.txt"));
+    await rm(join(options.payloadDir, "obsolete.txt"));
+    await put(options.payloadDir, "Obsolete.txt", "new release");
+    const upgrade = { ...options, payloadFiles: ["runtime/node.exe", "Obsolete.txt"] };
+    const updated = join(options.installDir, "app/Obsolete.txt");
+
+    await installApplication(upgrade);
+    assert.equal(await readFile(updated, "utf8"), "new release");
+    const entries = await readdir(join(options.installDir, "app"));
+    assert.equal(entries.filter(name => name.toLowerCase() === "obsolete.txt").length, 1);
+    await uninstallApplication(options);
+    await assert.rejects(readFile(updated), { code: "ENOENT" });
+    assert.equal(await readFile(join(options.installDir, "app/user-note.txt"), "utf8"), "USER_FILE");
+  });
+}
 
 test("install refuses unrelated directories, incomplete payloads, and extra-file collisions before replacing files", async (t) => {
   const options = await fixture(t);
@@ -211,7 +232,7 @@ test("a persistent sharing violation reports the exact file and can resume witho
   });
   syncBuiltinESMExports();
   try {
-    await assert.rejects(installApplication(options), { code: "EBUSY", managedFile: "obsolete.txt" });
+    await assert.rejects(installApplication(options), { code: "EBUSY", managedFile: "app/obsolete.txt" });
     assert.equal(attempts, 6);
     assert.equal(await readFile(changed, "utf8"), "old release");
     assert.equal(JSON.parse(await readFile(marker, "utf8")).phase, "installing");
@@ -222,6 +243,43 @@ test("a persistent sharing violation reports the exact file and can resume witho
   await installApplication(options);
   assert.equal(await readFile(changed, "utf8"), "new release");
   assert.equal(JSON.parse(await readFile(marker, "utf8")).phase, "installed");
+  assert.equal(await readFile(join(options.dataDir, "audit.json"), "utf8"), "SYNTHETIC_RETAIN_SENTINEL");
+});
+
+test("uninstall sharing violations leave the runtime, helper and marker available for retry", async (t) => {
+  const options = await fixture(t);
+  const name = "web-dist/asset.js";
+  await put(options.payloadDir, name, "script bytes");
+  await installApplication({ ...options, payloadFiles: [...options.payloadFiles, name] });
+  await put(options.installDir, "installer-helper.mjs", "uninstall helper");
+  await put(options.installDir, "app/user-note.txt", "USER_FILE");
+  const runtime = join(options.installDir, "app/runtime/node.exe");
+  const helper = join(options.installDir, "installer-helper.mjs");
+  const marker = join(options.installDir, ".flowhub-install.json");
+  const busy = join(options.installDir, "app", name);
+  let attempts = 0;
+  const unlink = fs.unlink;
+  const patch = t.mock.method(fs, "unlink", async (path: string) => {
+    if (path === busy && ++attempts <= 7) throw Object.assign(new Error("Sharing violation"), { code: "EBUSY" });
+    return unlink(path);
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(uninstallApplication(options), { code: "EBUSY", managedFile: `app/${name}` });
+    assert.equal(attempts, 6);
+    assert.equal(await readFile(runtime, "utf8"), "native fixture");
+    assert.equal(await readFile(helper, "utf8"), "uninstall helper");
+    assert.equal(await readFile(busy, "utf8"), "script bytes");
+    assert.equal(JSON.parse(await readFile(marker, "utf8")).phase, "installed");
+
+    await uninstallApplication(options);
+    assert.equal(attempts, 8);
+    for (const file of [runtime, helper, marker, busy]) await assert.rejects(readFile(file), { code: "ENOENT" });
+  } finally {
+    patch.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal(await readFile(join(options.installDir, "app/user-note.txt"), "utf8"), "USER_FILE");
   assert.equal(await readFile(join(options.dataDir, "audit.json"), "utf8"), "SYNTHETIC_RETAIN_SENTINEL");
 });
 
@@ -285,6 +343,10 @@ test("installation with a proven stale lock preserves the lock and user data", a
   assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
   const stale = JSON.stringify({ pid, createdAt: new Date().toISOString() });
   const path = join(options.dataDir, "daemon.lock");
+  for (const processBirth of ["win32:000", "linux:00000000-0000-0000-0000-000000000000:1", 1342975595]) {
+    await writeFile(path, JSON.stringify({ ...JSON.parse(stale), processBirth }));
+    await assert.rejects(installApplication(options), /INSTALL_DAEMON_LOCKED.*owner could not be verified/);
+  }
   await writeFile(path, stale);
   await put(options.payloadDir, "obsolete.txt", "new release");
   await assert.rejects(installApplication({ ...options, processInspector: async () => [{ ProcessId: pid }] }), /INSTALL_DAEMON_LOCKED/);
@@ -293,12 +355,15 @@ test("installation with a proven stale lock preserves the lock and user data", a
     return [];
   } }), /INSTALL_DAEMON_LOCKED.*changed/);
   assert.equal(await readFile(join(options.installDir, "app/obsolete.txt"), "utf8"), "old release");
-  await writeFile(path, stale);
-  await assert.rejects(installApplication({ ...options, progress: async (phase: string) => {
-    if (phase === "Checking program file destinations")
-      await writeFile(path, JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() }));
-  } }), /INSTALL_DAEMON_LOCKED.*still present/);
-  assert.equal(await readFile(join(options.installDir, "app/obsolete.txt"), "utf8"), "old release");
+  for (const milestone of ["Checking program file destinations", "Writing program files"]) {
+    await writeFile(path, stale);
+    const replacement = JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() });
+    await assert.rejects(installApplication({ ...options, progress: async (phase: string) => {
+      if (phase === milestone) await writeFile(path, replacement);
+    } }), /INSTALL_DAEMON_LOCKED.*changed/);
+    assert.equal(await readFile(path, "utf8"), replacement);
+    assert.equal(await readFile(join(options.installDir, "app/obsolete.txt"), "utf8"), "old release");
+  }
   await writeFile(path, stale);
   await installApplication(options);
   assert.equal(await readFile(join(options.installDir, "app/obsolete.txt"), "utf8"), "new release");
@@ -306,6 +371,67 @@ test("installation with a proven stale lock preserves the lock and user data", a
   await uninstallApplication(options);
   assert.equal(await readFile(path, "utf8"), stale);
   assert.equal(await readFile(join(options.dataDir, "audit.json"), "utf8"), "SYNTHETIC_RETAIN_SENTINEL");
+});
+
+test("installer accepts a reused PID only with a distinct, verified Windows process birth", async (t) => {
+  const options = await fixture(t);
+  await installApplication(options);
+  const path = join(options.dataDir, "daemon.lock");
+  const processBirth = "win32:134297559530000000";
+  const id = "b".repeat(32);
+  const stale = JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString(), id, processBirth });
+  const matching = { ProcessId: process.pid, ProcessBirth: processBirth };
+  const reused = { ProcessId: process.pid, ProcessBirth: "win32:134297559530000001" };
+  await writeFile(path, stale);
+  await put(options.payloadDir, "obsolete.txt", "new release");
+
+  for (const records of [[], [matching], [{ ProcessId: process.pid }], [{ ...matching, ProcessBirth: "win32:000" }], [matching, reused]]) {
+    const simulate = { ...options, processInspector: async () => records };
+    await assert.rejects(installApplication(simulate), /INSTALL_DAEMON_LOCKED/);
+    await assert.rejects(uninstallApplication(simulate), /INSTALL_DAEMON_LOCKED/);
+  }
+  assert.equal(await readFile(path, "utf8"), stale);
+  assert.equal(await readFile(join(options.installDir, "app/obsolete.txt"), "utf8"), "old release");
+
+  const reuse = { ...options, processInspector: async (pid: number) => {
+    assert.equal(pid, process.pid);
+    return [reused];
+  } };
+  const replacedPath = `${path}.replacement`;
+  await writeFile(replacedPath, stale);
+  await assert.rejects(installApplication({ ...reuse, progress: async (phase: string, completed: number) => {
+    if (phase === "Checking program file destinations" && completed === 0) await rename(replacedPath, path);
+  } }), /INSTALL_DAEMON_LOCKED.*changed/);
+  assert.equal(await readFile(join(options.installDir, "app/obsolete.txt"), "utf8"), "old release");
+
+  const pending = `${path}.pending-${id}`;
+  await link(path, pending);
+  await installApplication(reuse);
+  assert.equal(await readFile(join(options.installDir, "app/obsolete.txt"), "utf8"), "new release");
+  await uninstallApplication(reuse);
+  assert.equal(await readFile(path, "utf8"), stale);
+  assert.equal(await readFile(pending, "utf8"), stale);
+  assert.equal(await readFile(join(options.dataDir, "audit.json"), "utf8"), "SYNTHETIC_RETAIN_SENTINEL");
+});
+
+test("installer identifies the daemon's interrupted publication and preserves both lock names", async (t) => {
+  const options = await fixture(t);
+  const child = spawn(process.execPath, ["-e", ""], { stdio: "ignore", windowsHide: true });
+  assert.deepEqual(await once(child, "exit"), [0, null]);
+  const id = "a".repeat(32);
+  const lock = JSON.stringify({ pid: child.pid, createdAt: new Date().toISOString(), id });
+  const path = join(options.dataDir, "daemon.lock");
+  const unrelated = join(options.dataDir, "unrelated lock link");
+  const pending = `${path}.pending-${id}`;
+  await writeFile(path, lock);
+  await link(path, unrelated);
+  await assert.rejects(installApplication(options), /INSTALL_DAEMON_LOCKED/);
+  await rename(unrelated, pending);
+
+  await installApplication(options);
+  await uninstallApplication(options);
+  for (const name of [path, pending]) assert.equal(await readFile(name, "utf8"), lock);
+  assert.equal((await fs.stat(path)).nlink, 2);
 });
 
 test("Unicode bridge paths, external Node CLI references and options before serve all block replacement", async (t) => {
@@ -316,22 +442,26 @@ test("Unicode bridge paths, external Node CLI references and options before serv
   assert.doesNotThrow(() => assertProcessesStopped([{ ProcessId: 123, ExecutablePath: join(installDir, "Uninstall.exe"), CommandLine: `"${join(installDir, "Uninstall.exe")}" /S _?=${installDir}` }], installDir, 456));
 });
 
-test("Windows program paths reject drive roots, UNC and program/data overlap", () => {
+test("Windows program paths reject drive roots, UNC, reserved names and program/data overlap", () => {
   assert.doesNotThrow(() => validateWindowsPaths("C:\\用户 apps\\FlowHub", "C:\\用户 data\\FlowHub"));
-  for (const program of ["C:\\", "\\\\server\\share\\app", "C:\\data", "C:\\data\\app", "C:\\data\\..\\app", "C:\\app."])
+  for (const program of ["C:\\", "\\\\server\\share\\app", "C:\\data", "C:\\data\\app", "C:\\data\\..\\app", "C:\\app.",
+    "C:\\other/../app", "C:\\CON", "C:\\app\\COM¹.txt", "C:\\app\\NUL.log"])
     assert.throws(() => validateWindowsPaths(program, "C:\\data"), /INSTALL_PATH_UNSAFE/);
   assert.throws(() => validateWindowsPaths("C:\\parent", "C:\\parent\\data"), /INSTALL_PATH_UNSAFE/);
 });
 
-test("uninstall rejects marker traversal and directory-link replacements without deleting data", async (t) => {
+test("uninstall rejects traversal, reserved names and directory-link replacements without deleting data", async (t) => {
   const options = await fixture(t);
   await installApplication(options);
   const marker = join(options.installDir, ".flowhub-install.json");
   const original = await readFile(marker, "utf8");
   const state = JSON.parse(original);
-  await writeFile(marker, JSON.stringify({ ...state, payloadFiles: ["../audit.json"] }));
-  await assert.rejects(uninstallApplication(options), /INSTALL_OWNER_INVALID/);
-  assert.equal(await readFile(join(options.dataDir, "audit.json"), "utf8"), "SYNTHETIC_RETAIN_SENTINEL");
+  for (const name of ["../audit.json", "NUL.log", "nested/LPT².bin"]) {
+    await writeFile(marker, JSON.stringify({ ...state, payloadFiles: ["obsolete.txt", name] }));
+    await assert.rejects(uninstallApplication(options), /INSTALL_OWNER_INVALID/);
+    assert.equal(await readFile(join(options.installDir, "app/obsolete.txt"), "utf8"), "old release");
+    assert.equal(await readFile(join(options.dataDir, "audit.json"), "utf8"), "SYNTHETIC_RETAIN_SENTINEL");
+  }
   await writeFile(marker, original);
   await mkdir(join(options.installDir, "flowhub.cmd"));
   await assert.rejects(uninstallApplication(options), /INSTALL_OWNER_INVALID/);

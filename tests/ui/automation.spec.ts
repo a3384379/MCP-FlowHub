@@ -105,7 +105,7 @@ test("automatic incident run has no approval controls and a restricted host comp
     .getByRole("button", { name: "确认", exact: true })
     .click();
   await expect(
-    page.getByRole("heading", { name: /plan · 宿主待办/ }),
+    page.getByRole("heading", { name: "分析日志与查询意图 · 宿主待办" }),
   ).toBeVisible();
   await expect.poll(() => streamRequests).toBeGreaterThanOrEqual(2);
   const runId = new URL(page.url()).pathname.split("/").at(-1)!;
@@ -204,18 +204,34 @@ test("automatic incident run has no approval controls and a restricted host comp
     state = await checkpoint("report");
     await submit(state, {}, true);
     await expect.poll(async () => (await status()).state).toBe("SUCCEEDED");
-    await expect(page.getByText("已完成", { exact: true })).toBeVisible();
+    await expect(page.locator(".run-summary")).toContainText("已完成");
     await expect(page.getByRole("button", { name: /批准|拒绝/ })).toHaveCount(
       0,
     );
     await expect(page.getByText("调用参数", { exact: true })).toHaveCount(2);
     await expect(page.locator(".artifact")).toHaveCount(4);
     const completed = await status();
+    const trace = page.getByRole("region", { name: "执行过程" });
+    await expect(trace.locator("#run-step-need_db > summary")).toContainText("选择「是」");
+    await expect(trace.getByText(/查看 4 个产物/)).toBeVisible();
+    const logArtifact = page.locator(".artifact").filter({ hasText: completed.artifacts[0].id });
+    await logArtifact.getByRole("button", { name: "定位生成步骤" }).click();
+    const logStep = trace.locator("details#run-step-log");
+    await expect(logStep).toHaveAttribute("open", "");
+    await logStep.getByRole("button", { name: "定位 application/json" }).click();
+    await expect(logArtifact).toBeFocused();
+    for (const artifact of completed.artifacts) {
+      const step = workflow.nodes.find((node: any) => node.id === artifact.nodeId);
+      const row = page.locator(".artifact").filter({ hasText: artifact.id });
+      await expect(row.getByText("生成步骤 · " + step.title, { exact: true })).toBeVisible();
+    }
     for (const [mimeType, extension] of [["text/markdown", "md"], ["text/html", "html"]]) {
       const artifact = completed.artifacts.find((entry: { mimeType: string }) => entry.mimeType === mimeType);
       const artifactPath = "/runs/" + runId + "/artifacts/" + artifact.id;
       const row = page.locator(".artifact").filter({ hasText: artifact.id });
       await row.getByRole("button", { name: "查看", exact: true }).click();
+      await expect(page.getByRole("region", { name: "附件预览" }))
+        .toContainText("生成步骤 · 宿主报告 Skill 与显式模板降级");
       const doc = page.frameLocator('iframe[title="报告内容"]');
       await expect(doc.getByRole("heading", { name: "问题摘要" })).toBeVisible();
       const evidenceLink = doc.getByRole("navigation", { name: "报告目录" })
@@ -302,7 +318,9 @@ test("run details distinguish failure and cancellation without obsolete action b
     .toBe("FAILED");
   await page.goto("/runs/" + run.runId);
   await expect(page.locator(".run-summary")).toContainText("失败");
-  await expect(page.locator(".run-summary")).toContainText("BUDGET_EXCEEDED");
+  await expect(page.locator(".run-trace-focus")).toContainText("BUDGET_EXCEEDED");
+  await expect(page.locator(".run-trace-focus")).toContainText("超过执行预算");
+  await expect(page.locator(".run-trace-focus")).toContainText("步骤启动前");
   const cancelled = await api("/runs", "POST", {
     workflowId: source.workflowId,
     version: source.version,

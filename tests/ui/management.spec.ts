@@ -69,11 +69,12 @@ test("passwordless workspace, six pages, real flow canvas, save/validate, start 
     .getByRole("dialog")
     .getByRole("button", { name: "确认", exact: true })
     .click();
+  const workflowName = "试运行问题排查与报告（模拟样例）";
   await expect(
-    page.getByRole("heading", { name: "incident-staging", exact: true }),
+    page.getByRole("heading", { name: workflowName, exact: true }),
   ).toBeVisible();
   await expect(
-    page.getByRole("heading", { name: /plan · 宿主待办/ }),
+    page.getByRole("heading", { name: "分析日志与查询意图 · 宿主待办" }),
   ).toBeVisible({ timeout: 20000 });
   await expect(
     page.getByRole("button", { name: "手动提交", exact: true }),
@@ -97,8 +98,9 @@ test("passwordless workspace, six pages, real flow canvas, save/validate, start 
   const runId = runPath.split("/").at(-1)!;
   expect(instruction).toContain(runId);
   await page.getByRole("button", { name: "返回运行记录" }).click();
-  await page.getByRole("row").filter({ hasText: runId.slice(0, 24) })
-    .getByRole("button", { name: "查看详情 →" }).click();
+  const record = page.getByRole("row").filter({ hasText: runId.slice(0, 24) });
+  await expect(record.getByText(workflowName, { exact: true })).toBeVisible();
+  await record.getByRole("button", { name: "查看详情 →" }).click();
   await expect(page).toHaveURL(runPath);
   await expect(page.locator(".artifact")).toHaveCount(1);
   const previewUrl = /\/api\/v1\/runs\/[^/]+\/artifacts\/[^/?]+\?offset=0/;
@@ -134,7 +136,15 @@ test("run detail supports loading, retry, sparse history and return to the list"
   await page.route(/\/api\/v1\/runs\/historical-run\?after=/, async (route) => {
     await waiting;
     const response = responseStatus === 200
-      ? { data: { runId, workflowId: "旧版工作流", state: "SUCCEEDED" } }
+      ? { data: {
+          runId,
+          workflowId: "旧版工作流",
+          state: "SUCCEEDED",
+          artifacts: [
+            { id: "historical-log", nodeId: "old-log", mimeType: "application/json" },
+            { id: "historical-attachment", mimeType: "text/plain" },
+          ],
+        } }
       : { error: { message: "运行数据暂时不可用。" } };
     await route.fulfill({ status: responseStatus, json: response });
   });
@@ -147,7 +157,8 @@ test("run detail supports loading, retry, sparse history and return to the list"
     await page.getByRole("button", { name: "重试读取运行详情" }).click();
     await expect(page.getByRole("heading", { name: "旧版工作流" })).toBeVisible();
     await expect(page.getByText("快照哈希未记录")).toBeVisible();
-    await expect(page.getByText("尚未收集到证据。")).toBeVisible();
+    await expect(page.getByText("生成步骤 · old-log", { exact: true })).toBeVisible();
+    await expect(page.getByText("生成步骤 · 未记录", { exact: true })).toBeVisible();
     const listUrl = /\/api\/v1\/runs\?limit=/;
     await page.route(listUrl, (route) => route.fulfill({
       status: 503,
@@ -195,6 +206,10 @@ test("completed run drains its timeline and only refreshes again on request", as
     } } });
   });
   await page.goto("/runs/" + runId);
+  const originalEvents = page.getByText(/原始事件 · \d+ 条/);
+  await expect(originalEvents).toBeVisible();
+  await expect(page.getByText("TEST_EVENT_1", { exact: true })).toBeHidden();
+  await originalEvents.click();
   await expect(page.getByText("TEST_EVENT_2", { exact: true })).toBeVisible();
   await page.waitForTimeout(2400); // Longer than the old terminal polling interval.
   expect(cursors).toEqual([0, 1]);
@@ -212,6 +227,7 @@ test("completed run drains its timeline and only refreshes again on request", as
   } finally {
     release();
   }
+  await originalEvents.click();
   await expect(page.getByText("TEST_EVENT_2", { exact: true })).toBeVisible();
 });
 

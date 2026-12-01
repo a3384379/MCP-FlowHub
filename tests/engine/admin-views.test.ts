@@ -51,6 +51,31 @@ function run(index: number, overrides: Json = {}) {
   };
 }
 
+test("run history identifies each workflow by its execution snapshot", (t) => {
+  const db = new Database(":memory:"), repo = new Repository(db);
+  t.after(() => db.close());
+  repo.insert("workflows", workflow.workflowId, { name: "改名后的草稿" });
+  const deleted = { ...workflow, workflowId: "deleted-demo", name: "已删除的流程" };
+  repo.insert("workflows", deleted.workflowId, { name: deleted.name, deletedAt: new Date().toISOString() });
+  const records = [
+    run(1),
+    run(2, { workflowId: deleted.workflowId, snapshot: { workflow: deleted } }),
+    run(3, { workflowId: "legacy-demo", snapshot: undefined }),
+  ];
+  for (const record of records) repo.insert("runs", record.id, record);
+
+  const view = runListView(repo);
+  const first = view({ limit: "2" });
+  assert.deepEqual(first.data.map(r => [r.workflowId, r.workflowName]), [
+    ["legacy-demo", undefined],
+    [deleted.workflowId, deleted.name],
+  ]);
+  const older = view({ limit: "2", cursor: first.meta.nextCursor });
+  assert.deepEqual(older.data.map(r => [r.workflowId, r.workflowName]), [
+    [workflow.workflowId, workflow.name],
+  ]);
+});
+
 test("run pagination reaches all older history, binds filters, and stays stable when new runs arrive", (t) => {
   const db = new Database(":memory:"),
     repo = new Repository(db);

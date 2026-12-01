@@ -38,6 +38,7 @@ import {
   WorkflowViewport,
 } from "./features/workflows/WorkflowViewport";
 import { RunArtifacts } from "./features/runs/RunArtifacts";
+import { RunTrace } from "./features/runs/RunTrace";
 import { useRunDetail } from "./features/runs/useRunDetail";
 import { RunBusinessOutcome, RunContinuation } from "./features/runs/RunOutcome";
 import { ExecutionEvidence, ExecutionRequirements } from "./features/workflows/ExecutionRequirements";
@@ -3246,7 +3247,7 @@ function App() {
                   <table>
                     <thead>
                       <tr>
-                        <th>运行 / 工作流</th>
+                        <th>工作流 / 运行</th>
                         <th>环境</th>
                         <th>状态</th>
                         <th>时间</th>
@@ -3257,8 +3258,9 @@ function App() {
                       {runs.map((r) => (
                         <tr key={r.id}>
                           <td>
-                            <strong>{r.workflowId}</strong>
+                            <strong>{r.workflowName ?? r.workflowId ?? "工作流未记录"}</strong>
                             <small>
+                              {r.workflowName && r.workflowId && r.workflowName !== r.workflowId && `${r.workflowId} · `}
                               {r.id.slice(0, 24)}… · v{r.version}
                             </small>
                           </td>
@@ -3330,7 +3332,7 @@ function App() {
               <>
                 <PageHead
                   eyebrow="RUN DETAIL"
-                  title={run.workflowId ?? "运行详情"}
+                  title={run.workflowName ?? run.workflowId ?? "运行详情"}
                   text={run.version ? run.runId + " · v" + run.version : run.runId}
                 >
                   <button onClick={() => navigate("/runs")}>返回运行记录</button>
@@ -3360,92 +3362,23 @@ function App() {
                   <Badge tone={run.state === "SUCCEEDED" ? "green" : "amber"}>
                     {statusLabels[run.state] ?? run.state ?? "状态未记录"}
                   </Badge>
-                  <span>revision {run.revision}</span>
                   {run.syntheticExecution && <Badge>合成运行</Badge>}
-                  {typeof run.snapshotHash === "string" && run.snapshotHash
-                    ? <code>{run.snapshotHash.slice(0, 28)}…</code>
-                    : <span>快照哈希未记录</span>}
-                  {run.waitingReason && (
-                    <span className="error">{run.waitingReason}</span>
-                  )}
-                </div>
-                <section className="panel">
                   <RunBusinessOutcome summary={run.businessVerification} archived={run.reportArchived} detail />
-                  <ExecutionEvidence evidence={run.validationEvidence} hostResult={run.hostResultReceived} synthetic={run.syntheticExecution} />
-                  <button onClick={openAssistant}>使用助手解释当前运行</button>
-                  <p>聊天会附带当前运行，工具结果与来源可按轮次展开查看。</p>
-                </section>
+                </div>
+                {(run.checkpoint?.legacyDataUnavailable || run.outputAvailability === "VAULT_LOCKED") && (
+                  <p className="banner">此历史运行包含旧版加密数据，可在「系统设置」的「恢复旧版数据」中恢复。</p>
+                )}
                 <div className="run-grid">
-                  <section className="panel">
-                    <h2>执行步骤</h2>
-                    <p>当前节点：{run.currentNode}</p>
-                    {run.nodeDetails?.some((node: J) => node.nodeId === run.currentNode && node.executor === "codex_host") &&
-                      hostReceiptHint(run.waitingReason) && <p className="error">{hostReceiptHint(run.waitingReason)}</p>}
-                    {Array.isArray(run.nodeDetails) && run.nodeDetails.map((node: J) => <details key={node.nodeId}>
-                      <summary>{node.title} · {run.steps?.[node.nodeId] ?? "未记录"}{node.toolName ? " · " + node.toolName : ""}{node.durationMs > 0 ? " · " + node.durationMs + " ms" : ""}</summary>
-                      {node.executor && <p>执行者 {({
-                        codex_host: "Codex 宿主", assistant_local: "内置助手",
-                        hub_direct: "FlowHub", hub_template: "FlowHub 模板",
-                      } as Record<string, string>)[node.executor] ?? node.executor}
-                        {node.source?.name && " · " + node.source.name}
-                        {(node.source?.synthetic || node.source?.verification === "synthetic_fixture") && " · 合成"}
-                        {node.source?.origin === "flowhub" ? " · FlowHub 状态记录"
-                          : (node.source?.origin === "codex_host" || node.source?.checkpointId ||
-                            node.source?.verification === "host_reported" || node.source?.verification === "synthetic_fixture")
-                            && " · Codex 回报"}
-                        {node.executor === "hub_direct" && run.steps?.[node.nodeId] === "SUCCEEDED" && " · FlowHub 已记录调用"}
-                      </p>}
-                      {node.source?.argumentsHash && <p>回执参数摘要 <code>{node.source.argumentsHash}</code></p>}
-                      {node.source?.pluginName && (
-                        <p>{node.source.pluginName} · {(node.source.tools ?? []).map((call: J) => call.tool).join(" → ")}</p>
-                      )}
-                      {node.source?.toolCallId && <p>宿主调用 ID <code>{node.source.toolCallId}</code></p>}
-                      {node.errorCode && node.source?.artifactId && run.artifacts?.some((artifact: J) => artifact.id === node.source.artifactId) && (
-                        <p>失败诊断见运行产物 <code>{node.source.artifactId}</code></p>
-                      )}
-                      {node.arguments !== undefined && <><strong>调用参数</strong><pre>{pretty(node.arguments)}</pre></>}
-                      {run.outputs?.[node.nodeId] !== undefined && <><strong>执行结果</strong><pre>{pretty(run.outputs[node.nodeId])}</pre></>}
-                      {node.errorCode && <p className="error">{(node.executor === "codex_host" && hostReceiptHint(node.errorCode)) || node.errorCode}</p>}
-                    </details>)}
-                    <div className="timeline">
-                      {Object.entries(run.steps ?? {}).map(([id, state]) => (
-                        <div
-                          key={id}
-                          className={state === "SUCCEEDED" ? "done" : ""}
-                        >
-                          <i>
-                            {state === "SUCCEEDED"
-                              ? "✓"
-                              : state === "SKIPPED"
-                                ? "−"
-                                : "○"}
-                          </i>
-                          <strong>{id}</strong>
-                          <Badge
-                            tone={state === "SUCCEEDED" ? "green" : "gray"}
-                          >
-                            {String(state)}
-                          </Badge>
-                        </div>
-                      ))}
-                    </div>
-                  </section>
-                  <div>
-                    {(run.checkpoint?.legacyDataUnavailable || run.outputAvailability === "VAULT_LOCKED") && (
-                      <p className="banner">此历史运行包含旧版加密数据，可在「系统设置」的「恢复旧版数据」中恢复。</p>
-                    )}
-                    {run.checkpoint && (
-                      <section className="panel">
-                        <Badge>WAITING_AGENT · {run.checkpoint.kind}</Badge>
-                        <h2>{run.checkpoint.nodeId} · 宿主待办</h2>
+                  <RunTrace
+                    key={run.runId}
+                    run={run}
+                    checkpoint={run.checkpoint && (
+                      <section className="run-handoff">
+                        <h3>{run.nodeDetails?.find((node: J) => node.nodeId === run.checkpoint.nodeId)?.title ?? run.checkpoint.nodeId} · 宿主待办</h3>
                         <p>{run.checkpoint.instruction}</p>
                         {run.checkpoint.claimedAt && <p>当前检查点已认领，等待接力会话提交回执。</p>}
                         <RunContinuation key={run.runId} run={run} />
                         <RunAnalysisControl api={api} run={run}/>
-                        <small>
-                          等待已连接的 Codex 通过 workflow_status
-                          获取交接信息，并通过 workflow_advance 提交结构化结果。
-                        </small>
                         <div className="actions">
                           <button
                             onClick={() =>
@@ -3469,72 +3402,100 @@ function App() {
                         </div>
                       </section>
                     )}
-                    {run.state === "BLOCKED" && (
-                      <button
-                        onClick={() =>
-                          act(async () => {
-                            await api(
-                              "/runs/" + run.runId + "/resume",
-                              "POST",
-                              {},
-                            );
-                            await refreshRun();
-                          })
-                        }
-                      >
-                        条件恢复后继续
-                      </button>
-                    )}
-                    {[
-                      "OUTCOME_UNKNOWN",
-                      "FAILED",
-                      "REJECTED",
-                      "CANCELLED",
-                    ].includes(run.state) && (
-                      <button
-                        onClick={() =>
-                          act(async () => {
-                            const reason = inCodexWorkspace
-                              ? await workspaceDialog("人工复核并创建新运行", "创建新运行", "复核原因")
-                              : prompt(
-                              "复核原因（保留原运行终态，创建新运行）",
-                            );
-                            if (reason) {
-                              const r = await api(
-                                "/runs/" + run.runId + "/review",
+                    actions={<>
+                      {run.state === "BLOCKED" && (
+                        <button
+                          onClick={() =>
+                            act(async () => {
+                              await api(
+                                "/runs/" + run.runId + "/resume",
                                 "POST",
-                                { reason, idempotencyKey: uid() },
+                                {},
                               );
-                              navigate("/runs/" + r.runId);
-                            }
-                          })
-                        }
-                      >
-                        人工复核并创建新运行
-                      </button>
-                    )}
+                              await refreshRun();
+                            })
+                          }
+                        >
+                          条件恢复后继续
+                        </button>
+                      )}
+                      {[
+                        "OUTCOME_UNKNOWN",
+                        "FAILED",
+                        "REJECTED",
+                        "CANCELLED",
+                      ].includes(run.state) && (
+                        <button
+                          onClick={() =>
+                            act(async () => {
+                              const reason = inCodexWorkspace
+                                ? await workspaceDialog("人工复核并创建新运行", "创建新运行", "复核原因")
+                                : prompt(
+                                "复核原因（保留原运行终态，创建新运行）",
+                              );
+                              if (reason) {
+                                const r = await api(
+                                  "/runs/" + run.runId + "/review",
+                                  "POST",
+                                  { reason, idempotencyKey: uid() },
+                                );
+                                navigate("/runs/" + r.runId);
+                              }
+                            })
+                          }
+                        >
+                          人工复核并创建新运行
+                        </button>
+                      )}
+                    </>}
+                    renderStepDetails={(nodeId) => {
+                      const node = run.nodeDetails?.find((item: J) => item.nodeId === nodeId);
+                      if (!node) return null;
+                      return <>
+                          {node.executor && <p>执行者 {({
+                            codex_host: "Codex 宿主", assistant_local: "内置助手",
+                            hub_direct: "FlowHub", hub_template: "FlowHub 模板",
+                          } as Record<string, string>)[node.executor] ?? node.executor}
+                            {node.source?.name && " · " + node.source.name}
+                            {(node.source?.synthetic || node.source?.verification === "synthetic_fixture") && " · 合成"}
+                            {node.source?.origin === "flowhub" ? " · FlowHub 状态记录"
+                              : (node.source?.origin === "codex_host" || node.source?.checkpointId ||
+                                node.source?.verification === "host_reported" || node.source?.verification === "synthetic_fixture")
+                                && " · Codex 回报"}
+                            {node.executor === "hub_direct" && run.steps?.[node.nodeId] === "SUCCEEDED" && " · FlowHub 已记录调用"}
+                          </p>}
+                          {node.source?.argumentsHash && <p>回执参数摘要 <code>{node.source.argumentsHash}</code></p>}
+                          {node.source?.pluginName && (
+                            <p>{node.source.pluginName} · {(node.source.tools ?? []).map((call: J) => call.tool).join(" → ")}</p>
+                          )}
+                          {node.source?.toolCallId && <p>宿主调用 ID <code>{node.source.toolCallId}</code></p>}
+                          {node.errorCode && node.source?.artifactId && run.artifacts?.some((artifact: J) => artifact.id === node.source.artifactId) && (
+                            <p>失败诊断见运行产物 <code>{node.source.artifactId}</code></p>
+                          )}
+                          {node.arguments !== undefined && <><strong>调用参数</strong><pre>{pretty(node.arguments)}</pre></>}
+                          {run.outputs?.[node.nodeId] !== undefined && <><strong>执行结果</strong><pre>{pretty(run.outputs[node.nodeId])}</pre></>}
+                          {node.executor === "codex_host" && hostReceiptHint(node.errorCode) && <p className="error">{hostReceiptHint(node.errorCode)}</p>}
+                      </>;
+                    }}
+                  />
+                  <div>
                     <RunArtifacts
                       key={run.runId}
                       runId={run.runId}
                       artifacts={Array.isArray(run.artifacts) ? run.artifacts : []}
+                      steps={Array.isArray(run.nodeDetails) ? run.nodeDetails : []}
                       onPreview={setPreviewArtifactId}
                       getChunk={(path, signal) => api(path, "GET", undefined, undefined, signal)}
                       getDownload={(path, signal) => apiResponse(path, "GET", undefined, undefined, signal)}
                     />
                     <section className="panel">
-                      <h2>事件时间线</h2>
-                      {run.events.map((e: J) => (
-                        <div className="event" key={e.seq}>
-                          <code>#{e.seq}</code>
-                          <strong>{e.type}</strong>
-                          <small>
-                            {e.nodeId} ·{" "}
-                            {new Date(e.createdAt).toLocaleTimeString("zh-CN", {
-                              timeZone: "Asia/Shanghai",
-                            })}
-                          </small>
-                        </div>
-                      ))}
+                      <ExecutionEvidence evidence={run.validationEvidence} hostResult={run.hostResultReceived} synthetic={run.syntheticExecution} />
+                      <button onClick={openAssistant}>使用助手解释当前运行</button>
+                      <p>聊天会附带当前运行，工具结果与来源可按轮次展开查看。</p>
+                      <small className="run-evidence-technical">
+                        revision {run.revision} · {typeof run.snapshotHash === "string"
+                          ? <code>{run.snapshotHash}</code> : "快照哈希未记录"}
+                      </small>
                     </section>
                   </div>
                 </div>

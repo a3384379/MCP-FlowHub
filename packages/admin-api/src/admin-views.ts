@@ -187,6 +187,7 @@ export function runListView(repo: Repository, cursorKey = randomBytes(32)) {
         return {
           id: r.id,
           workflowId: r.workflowId,
+          workflowName: r.snapshot?.workflow?.name,
           version: r.version,
           environment: r.environment,
           state: r.state,

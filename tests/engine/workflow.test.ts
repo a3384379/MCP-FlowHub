@@ -966,6 +966,16 @@ test("Web-created guided run is owned by the selected restricted host and retain
     await new Promise(r => setTimeout(r, 20));
   }
   assert.equal(state.state, "SUCCEEDED");
+  const decision = state.events.find((event: Json) => event.type === "CONDITION_SELECTED");
+  assert.equal(decision.nodeId, "need_db");
+  assert.equal(decision.selectedPort, "false");
+  assert.deepEqual(decision.skippedNodeIds, ["db"]);
+  const archives = state.events.filter((event: Json) => event.type === "REPORT_ARCHIVED");
+  assert.equal(archives.length, 1);
+  assert.equal(archives[0].nodeId, "report");
+  assert.equal(archives[0].skillExecution, "not_used");
+  assert.deepEqual(archives[0].artifactIds, state.artifacts
+    .filter((artifact: Json) => artifact.nodeId === "report").map((artifact: Json) => artifact.id));
   await api("/clients/" + owner + "/revoke", {});
   assert.throws(() => d.engine.start({ workflowId: "incident-staging", version: "1.0.0", mode: "guided", inputs,
     idempotencyKey: crypto.randomUUID() }, owner), { code: "WORKFLOW_NOT_AVAILABLE" });
